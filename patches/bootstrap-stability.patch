@@ -1,60 +1,250 @@
 diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m b/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
-index cf06b9e..338da1c 100644
+index cf06b9e..920aa66 100644
 --- a/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
 +++ b/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
-@@ -1,6 +1,7 @@
+@@ -1,149 +1,81 @@
  #import "DOBootstrapper+zstd.h"
  
  #import "zstd.h"
+-#define BUFFER_SIZE 8192
++#import <errno.h>
++#import <stdio.h>
++#import <string.h>
 +#import <unistd.h>
- #define BUFFER_SIZE 8192
++
++static NSError *bootstrapDecompressionError(NSString *description)
++{
++    return [NSError errorWithDomain:bootstrapErrorDomain
++                               code:BootstrapErrorCodeFailedDecompressing
++                           userInfo:@{NSLocalizedDescriptionKey: description}];
++}
  
  @implementation DOBootstrapper (zstd)
-@@ -135,15 +136,24 @@
-         total_bytes_read += bytes_read;
+ 
+ - (NSError *)decompressZstd:(NSString *)zstdPath toTar:(NSString *)tarPath
+ {
+-    // Open the input file for reading
+-    FILE *input_file = fopen(zstdPath.fileSystemRepresentation, "rb");
+-    if (input_file == NULL) {
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to open input file %@: %s", zstdPath, strerror(errno)]}];
+-    }
+-
+-    // Open the output file for writing
+-    FILE *output_file = fopen(tarPath.fileSystemRepresentation, "wb");
+-    if (output_file == NULL) {
+-        fclose(input_file);
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to open output file %@: %s", tarPath, strerror(errno)]}];
+-    }
+-
+-    // Create a ZSTD decompression context
+-    ZSTD_DCtx *dctx = ZSTD_createDCtx();
+-    if (dctx == NULL) {
+-        fclose(input_file);
+-        fclose(output_file);
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : @"Failed to create ZSTD decompression context"}];
+-    }
+-
+-    // Create a buffer for reading input data
+-    uint8_t *input_buffer = (uint8_t *) malloc(BUFFER_SIZE);
+-    if (input_buffer == NULL) {
+-        ZSTD_freeDCtx(dctx);
+-        fclose(input_file);
+-        fclose(output_file);
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : @"Failed to allocate input buffer"}];
+-    }
+-
+-    // Create a buffer for writing output data
+-    uint8_t *output_buffer = (uint8_t *) malloc(BUFFER_SIZE);
+-    if (output_buffer == NULL) {
+-        free(input_buffer);
+-        ZSTD_freeDCtx(dctx);
+-        fclose(input_file);
+-        fclose(output_file);
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : @"Failed to allocate output buffer"}];
++    FILE *input = fopen(zstdPath.fileSystemRepresentation, "rb");
++    if (!input) {
++        return bootstrapDecompressionError([NSString stringWithFormat:@"Could not open bootstrap archive %@: %s", zstdPath, strerror(errno)]);
+     }
+-
+-    // Create a ZSTD decompression stream
+-    ZSTD_inBuffer in = {0};
+-    ZSTD_outBuffer out = {0};
+-    ZSTD_DStream *dstream = ZSTD_createDStream();
+-    if (dstream == NULL) {
+-        free(output_buffer);
+-        free(input_buffer);
+-        ZSTD_freeDCtx(dctx);
+-        fclose(input_file);
+-        fclose(output_file);
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : @"Failed to create ZSTD decompression stream"}];
++    FILE *output = fopen(tarPath.fileSystemRepresentation, "wb");
++    if (!output) {
++        NSError *error = bootstrapDecompressionError([NSString stringWithFormat:@"Could not create bootstrap tar %@: %s", tarPath, strerror(errno)]);
++        fclose(input);
++        return error;
      }
  
-+    BOOL incomplete = ret != 0;
-+    BOOL flushFailed = fflush(output_file) != 0;
-+
-     // Clean up resources
-     ZSTD_freeDStream(dstream);
-     free(output_buffer);
-     free(input_buffer);
-     ZSTD_freeDCtx(dctx);
-     fclose(input_file);
--    fclose(output_file);
-+    BOOL closeFailed = fclose(output_file) != 0;
-+
-+    if (incomplete || flushFailed || closeFailed) {
-+        unlink(tarPath.fileSystemRepresentation);
-+        NSString *reason = incomplete ? @"Truncated ZSTD bootstrap archive" : @"Failed to finish writing bootstrap tar";
-+        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : reason}];
-+    }
+-    // Initialize the ZSTD decompression stream
+-    size_t ret = ZSTD_initDStream(dstream);
+-    if (ZSTD_isError(ret)) {
+-        ZSTD_freeDStream(dstream);
+-        free(output_buffer);
+-        free(input_buffer);
+-        ZSTD_freeDCtx(dctx);
+-        fclose(input_file);
+-        fclose(output_file);
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to initialize ZSTD decompression stream: %s", ZSTD_getErrorName(ret)]}];
+-    }
+-    
+-    // Read and decompress the input file
+-    size_t total_bytes_read = 0;
+-    size_t total_bytes_written = 0;
+-    size_t bytes_read;
+-    size_t bytes_written;
+-    while (1) {
+-        // Read input data into the input buffer
+-        bytes_read = fread(input_buffer, 1, BUFFER_SIZE, input_file);
+-        if (bytes_read == 0) {
+-            if (feof(input_file)) {
+-                // End of input file reached, break out of loop
+-                break;
+-            } else {
+-                ZSTD_freeDStream(dstream);
+-                free(output_buffer);
+-                free(input_buffer);
+-                ZSTD_freeDCtx(dctx);
+-                fclose(input_file);
+-                fclose(output_file);
+-                return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to read input file: %s", strerror(errno)]}];
+-            }
++    NSError *error = nil;
++    ZSTD_DStream *stream = ZSTD_createDStream();
++    if (!stream) {
++        error = bootstrapDecompressionError(@"Could not create ZSTD stream");
++    } else {
++        size_t remaining = ZSTD_initDStream(stream);
++        if (ZSTD_isError(remaining)) {
++            error = bootstrapDecompressionError([NSString stringWithFormat:@"Could not initialize ZSTD stream: %s", ZSTD_getErrorName(remaining)]);
+         }
+-
+-        in.src = input_buffer;
+-        in.size = bytes_read;
+-        in.pos = 0;
+-
+-        while (in.pos < in.size) {
+-            // Initialize the output buffer
+-            out.dst = output_buffer;
+-            out.size = BUFFER_SIZE;
+-            out.pos = 0;
+-
+-            // Decompress the input data
+-            ret = ZSTD_decompressStream(dstream, &out, &in);
+-            if (ZSTD_isError(ret)) {
+-                ZSTD_freeDStream(dstream);
+-                free(output_buffer);
+-                free(input_buffer);
+-                ZSTD_freeDCtx(dctx);
+-                fclose(input_file);
+-                fclose(output_file);
+-                return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to decompress input data: %s", ZSTD_getErrorName(ret)]}];
++        unsigned char inputBytes[8192], outputBytes[8192];
++        BOOL receivedInput = NO;
++        while (!error) {
++            size_t count = fread(inputBytes, 1, sizeof(inputBytes), input);
++            if (count == 0) {
++                if (ferror(input)) {
++                    error = bootstrapDecompressionError([NSString stringWithFormat:@"Could not read bootstrap archive: %s", strerror(errno)]);
++                } else if (!receivedInput || remaining != 0) {
++                    error = bootstrapDecompressionError(@"Empty or truncated ZSTD bootstrap archive");
++                }
++                break;
+             }
  
-     return nil;
+-            // Write the decompressed data to the output file
+-            bytes_written = fwrite(output_buffer, 1, out.pos, output_file);
+-            if (bytes_written != out.pos) {
+-                ZSTD_freeDStream(dstream);
+-                free(output_buffer);
+-                free(input_buffer);
+-                ZSTD_freeDCtx(dctx);
+-                fclose(input_file);
+-                fclose(output_file);
+-                return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to write output file: %s", strerror(errno)]}];
++            receivedInput = YES;
++            ZSTD_inBuffer in = { inputBytes, count, 0 };
++            while (YES) {
++                ZSTD_outBuffer out = { outputBytes, sizeof(outputBytes), 0 };
++                remaining = ZSTD_decompressStream(stream, &out, &in);
++                if (ZSTD_isError(remaining)) {
++                    error = bootstrapDecompressionError([NSString stringWithFormat:@"Could not decode bootstrap archive: %s", ZSTD_getErrorName(remaining)]);
++                    break;
++                }
++                if (fwrite(outputBytes, 1, out.pos, output) != out.pos) {
++                    error = bootstrapDecompressionError([NSString stringWithFormat:@"Could not write bootstrap tar: %s", strerror(errno)]);
++                    break;
++                }
++                if (in.pos == in.size && (out.pos < out.size || remaining == 0)) break;
+             }
+-
+-            total_bytes_written += bytes_written;
+         }
+ 
+-        total_bytes_read += bytes_read;
++        ZSTD_freeDStream(stream);
+     }
+ 
+-    // Clean up resources
+-    ZSTD_freeDStream(dstream);
+-    free(output_buffer);
+-    free(input_buffer);
+-    ZSTD_freeDCtx(dctx);
+-    fclose(input_file);
+-    fclose(output_file);
+-
+-    return nil;
++    fclose(input);
++    if (fclose(output) != 0 && !error) {
++        error = bootstrapDecompressionError([NSString stringWithFormat:@"Could not finish bootstrap tar: %s", strerror(errno)]);
++    }
++    if (error) unlink(tarPath.fileSystemRepresentation);
++    return error;
  }
  
 -@end
 \ No newline at end of file
 +@end
 diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper.m b/Application/Dopamine/Jailbreak/DOBootstrapper.m
-index 2709c96..2462d8c 100644
+index 2709c96..70f952d 100644
 --- a/Application/Dopamine/Jailbreak/DOBootstrapper.m
 +++ b/Application/Dopamine/Jailbreak/DOBootstrapper.m
-@@ -411,17 +411,23 @@ static void restart_network_policy_daemons(void)
-     NSString *bootstrapTar = [@"/var/tmp" stringByAppendingPathComponent:@"bootstrap.tar"];
-     NSError *decompressionError = [self decompressZstd:path toTar:bootstrapTar];
-     if (decompressionError) {
-+        [[NSFileManager defaultManager] removeItemAtPath:bootstrapTar error:nil];
-         completion(decompressionError);
+@@ -408,23 +408,42 @@ static void restart_network_policy_daemons(void)
+ 
+ - (void)extractBootstrap:(NSString *)path withCompletion:(void (^)(NSError *))completion
+ {
+-    NSString *bootstrapTar = [@"/var/tmp" stringByAppendingPathComponent:@"bootstrap.tar"];
+-    NSError *decompressionError = [self decompressZstd:path toTar:bootstrapTar];
+-    if (decompressionError) {
+-        completion(decompressionError);
++    char temporaryDirectory[] = "/var/tmp/dopamine-bootstrap.XXXXXX";
++    if (!mkdtemp(temporaryDirectory)) {
++        completion(bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed creating temporary bootstrap directory: %s", strerror(errno)]));
          return;
      }
-     
-     decompressionError = [self extractTar:bootstrapTar toPath:@"/"];
-+    [[NSFileManager defaultManager] removeItemAtPath:bootstrapTar error:nil];
-     if (decompressionError) {
-         completion(decompressionError);
+-    
+-    decompressionError = [self extractTar:bootstrapTar toPath:@"/"];
+-    if (decompressionError) {
+-        completion(decompressionError);
++    NSString *workingPath = [NSString stringWithUTF8String:temporaryDirectory];
++    NSString *bootstrapTar = [workingPath stringByAppendingPathComponent:@"bootstrap.tar"];
++    NSError *archiveError = [self decompressZstd:path toTar:bootstrapTar];
++    if (!archiveError) archiveError = [self extractTar:bootstrapTar toPath:@"/"];
++    [[NSFileManager defaultManager] removeItemAtPath:workingPath error:nil];
++    if (archiveError) {
++        completion(archiveError);
++        return;
++    }
++    if (![self hasValidBootstrapLayout]) {
++        completion(bootstrapErrorWithDescription(@"Extracted bootstrap is missing dpkg, its status database, or has an incompatible layout"));
          return;
      }
      
@@ -67,33 +257,52 @@ index 2709c96..2462d8c 100644
      completion(nil);
  }
  
-@@ -615,10 +621,23 @@ static void restart_network_policy_daemons(void)
-         ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/var/jb")];
++- (BOOL)hasValidBootstrapLayout
++{
++    NSFileManager *manager = [NSFileManager defaultManager];
++    return [manager isExecutableFileAtPath:JBROOT_PATH(@"/usr/bin/dpkg")] &&
++        [manager isReadableFileAtPath:JBROOT_PATH(@"/var/lib/dpkg/status")] &&
++        ![self fileOrSymlinkExistsAtPath:JBROOT_PATH(@"/.jbroot")] &&
++        ![self fileOrSymlinkExistsAtPath:JBROOT_PATH(@"/var/jb")];
++}
++
+ - (NSError *)updateVarJbSymlink
+ {
+     // Remove /var/jb as it might be wrong
+@@ -610,16 +629,24 @@ static void restart_network_policy_daemons(void)
+     };
+     
+     
+-    BOOL bootstrapLayoutValid = [[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/usr/bin/dpkg")] &&
+-        ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/.jbroot")] &&
+-        ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/var/jb")];
++    BOOL bootstrapLayoutValid = [self hasValidBootstrapLayout];
      BOOL needsBootstrap = ![[NSFileManager defaultManager] fileExistsAtPath:installedPath] || !bootstrapLayoutValid;
      if (needsBootstrap) {
+-        // First, wipe any existing content that's not basebin
+-        for (NSURL *subItemURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:JBROOT_PATH(@"/")] includingPropertiesForKeys:nil options:0 error:nil]) {
+-            if (![subItemURL.lastPathComponent isEqualToString:@"basebin"]) {
+-                [[NSFileManager defaultManager] removeItemAtURL:subItemURL error:nil];
+-            }
 +        NSString *bootstrapZstdPath = [NSString stringWithFormat:@"%@/bootstrap_%@.tar.zst", [NSBundle mainBundle].bundlePath, [self bootstrapVersion]];
 +        if (![[NSFileManager defaultManager] fileExistsAtPath:bootstrapZstdPath]) {
 +            completion(bootstrapErrorWithDescription([NSString stringWithFormat:@"Missing bundled bootstrap archive: %@", bootstrapZstdPath]));
 +            return;
 +        }
-         // First, wipe any existing content that's not basebin
--        for (NSURL *subItemURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:JBROOT_PATH(@"/")] includingPropertiesForKeys:nil options:0 error:nil]) {
++        // Preserve any previous installation or partially extracted bootstrap for recovery.
 +        NSArray<NSURL *> *subItems = [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:JBROOT_PATH(@"/")] includingPropertiesForKeys:nil options:0 error:&error];
 +        if (!subItems) {
 +            completion(error);
 +            return;
 +        }
 +        for (NSURL *subItemURL in subItems) {
-             if (![subItemURL.lastPathComponent isEqualToString:@"basebin"]) {
--                [[NSFileManager defaultManager] removeItemAtURL:subItemURL error:nil];
-+                if (![[NSFileManager defaultManager] removeItemAtURL:subItemURL error:&error]) {
-+                    completion(error);
-+                    return;
-+                }
-             }
++            if ([subItemURL.lastPathComponent isEqualToString:@"basebin"]) continue;
++            completion(bootstrapErrorWithDescription([NSString stringWithFormat:@"Refusing to overwrite an unrecognized bootstrap containing %@", subItemURL.lastPathComponent]));
++            return;
          }
          
-@@ -632,7 +651,6 @@ static void restart_network_policy_daemons(void)
+         /*void (^bootstrapDownloadCompletion)(NSString *, NSError *) = ^(NSString *path, NSError *error) {
+@@ -632,7 +659,6 @@ static void restart_network_policy_daemons(void)
          
          [[DOUIManager sharedInstance] sendLog:@"Extracting Bootstrap" debug:NO];
  
@@ -101,7 +310,7 @@ index 2709c96..2462d8c 100644
          [self extractBootstrap:bootstrapZstdPath withCompletion:bootstrapFinishedCompletion];
  
          /*NSString *documentsCandidate = @"/var/mobile/Documents/bootstrap.tar.zstd";
-@@ -674,19 +692,18 @@ static void restart_network_policy_daemons(void)
+@@ -674,19 +700,19 @@ static void restart_network_policy_daemons(void)
  - (NSString *)installedVersionForPackageWithIdentifier:(NSString *)identifier
  {
      NSString *dpkgStatus = [NSString stringWithContentsOfFile:JBROOT_PATH(@"/var/lib/dpkg/status") encoding:NSUTF8StringEncoding error:nil];
@@ -127,7 +336,8 @@ index 2709c96..2462d8c 100644
 +            else if ([line hasPrefix:@"Status: "]) status = [line substringFromIndex:8];
 +            else if ([line hasPrefix:@"Version: "]) version = [line substringFromIndex:9];
 +        }];
-+        if ([packageName isEqualToString:identifier] && [status isEqualToString:@"install ok installed"]) return version;
++        BOOL installed = [status isEqualToString:@"install ok installed"] || [status isEqualToString:@"hold ok installed"];
++        if ([packageName isEqualToString:identifier] && installed && version.length) return version;
      }
      return nil;
  }

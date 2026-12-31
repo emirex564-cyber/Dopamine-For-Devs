@@ -1,21 +1,39 @@
-# Dopamine bootstrap stability work
+# Dopamine For Devs — bootstrap
 
-This repository contains bootstrap-only changes for [chpeagle7/Dopamine-Terminus](https://github.com/chpeagle7/Dopamine-Terminus), based on commit `93cf75da3b25b46dad0a7cdd8fe84e83f05a2a58` on branch `3.x`. It contains no exploit or bypass changes.
+Bu depo Procursus bootstrap arşivlerini doğrulayan, kurulu paketleri denetleyen ve iPhone tanı arşivi oluşturan betikleri içerir. Kaynak yama Dopamine-Terminus `3.x` dalındaki `93cf75d` commit’i temel alır. [Kaynak commit](https://github.com/chpeagle7/Dopamine-Terminus/commit/93cf75da3b25b46dad0a7cdd8fe84e83f05a2a58)
 
-## Changes
+## Arşivleri hazırlama ve denetleme
 
-- `patches/bootstrap-stability.patch` rejects a truncated ZSTD archive, removes the temporary tar after extraction, reports marker and cleanup failures, and checks that the bundled archive exists before removing an invalid bootstrap.
-- The package status lookup now requires the exact package identifier and `install ok installed` state. This prevents partially removed packages or similarly named packages from being mistaken for installed dependencies.
-- `Diagnostics/collect.sh` gathers local crash and panic reports, recent system logs, package status, and rootless app and preference bundle listings into a private tarball. It makes no device changes besides writing that tarball.
+Mac’te `curl`, `zstd` ve `tar` varsa iki Procursus arşivini indirip doğrula. Betik hem sıkıştırılmış veriyi hem de tar içindeki dpkg yollarını kontrol eder. Doğrulamalar bitene kadar çıktıdaki arşivlere dokunmaz.
 
-## Device diagnostics
+```sh
+sh Bootstrap/download.sh ./archives
+```
 
-Run `Diagnostics/collect.sh /var/mobile/Documents` on the jailbroken device as root. The archive path is printed at the end. The archive can contain private device and app data; review it before sharing.
+Cihazda mevcut bootstrap’ı denetle. Yolu değiştirerek Mac’te bir bootstrap dosya ağacını da inceleyebilirsin. Betik verilen kökteki programları çalıştırmaz.
 
-The current evidence does not identify the cause of a two-minute kernel panic, a missing SnowBoard preference pane, or launch failures in TrollStore Lite and Installer 5.2. Device panic and crash logs plus package versions are required to establish those causes.
+```sh
+sh Bootstrap/audit.sh /var/jb
+```
 
-## Verification
+Çıktıda Sileo, SnowBoard, PreferenceLoader, ElleKit, TrollStore satırları ve Installer paketleri aranır. Yarım kalmış paket durumları, tweak dizinleri, ayar girdi dosyaları ve uygulama bundle’larının `Info.plist` ile çalıştırılabilir dosyaları gösterilir. `plutil` bulunmazsa uygulama denetimi dosya düzeyinde kalır. Bu çıktı tweak’in yüklendiğini veya uygulamanın çalıştığını doğrulamaz.
 
-- The ZSTD decompressor was compiled with macOS Foundation and libzstd. A complete fixture decompressed byte-for-byte, while a truncated fixture returned an error and left no output tar.
-- `sh -n Diagnostics/collect.sh` and `git diff --check` passed.
-- An iOS app build and on-device validation were unavailable because this machine has no full Xcode installation and no connected iPhone.
+## Tanı arşivi
+
+`Bootstrap` ve `Diagnostics` dizinlerini yan yana tut. iPhone’da şu komut, erişilebilen panic ve çökme raporlarını, son 20 dakikanın sistem logunu ve bootstrap denetimini yerel bir arşive toplar.
+
+```sh
+sh Diagnostics/collect.sh /var/mobile/Documents
+```
+
+Arşiv yolu komutun sonunda yazılır. Hangi komutların eksik olduğu ve hangi dosyaların alınamadığı `report/commands/status.txt` içinde yer alır. Arşiv yalnızca komutu çalıştıran kullanıcıya açık oluşturulur ve hiçbir yere yüklenmez. Root ile toplarsan arşivi aynı kullanıcıyla dışarı al. Sistem loglarını toplamadan çalıştırmak için `DOPAMINE_SKIP_UNIFIED_LOG=1` kullan.
+
+## Kaynak yama
+
+[Bootstrap yaması](patches/bootstrap-stability.patch) boş ve kesilmiş ZSTD verisini reddeder, her açma işlemi için ayrı bir geçici dizin kullanır ve çıkarılan düzeni kontrol ettikten sonra kurulum işaretini yazar. Tanınmayan eski bootstrap içeriğini koruyup hata döndürür. Paket kontrolü tam kimlik eşleşmesi ister ve `hold ok installed` durumunu kabul eder. Yama yalnızca iki bootstrap kaynak dosyasını değiştirir.
+
+Mac’te iki gerçek Procursus arşivi açıldı ve bozuk girdi örnekleri reddedildi. iPhone 11 üzerinde IPA veya tweak çalışma testi yapılmadı. İki dakika sonraki kernel panic, SnowBoard’un Ayarlar’da görünmemesi ve TrollStore Lite / Installer 5.2 açılış sorunları için cihaz raporları gerekir.
+
+```sh
+sh Tests/smoke.sh
+```

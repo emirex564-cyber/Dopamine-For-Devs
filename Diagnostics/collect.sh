@@ -1,57 +1,88 @@
 #!/bin/sh
-# Collects local diagnostics only. It does not change jailbreak or app state.
-set -u
+# Collect local diagnostics in an archive owned by the caller.
+set -eu
 umask 077
 
 output_dir=${1:-/var/mobile/Documents}
-case "$output_dir" in
-    /*) ;;
-    *) printf '%s\n' 'Output directory must be an absolute path' >&2; exit 2 ;;
-esac
-mkdir -p "$output_dir" || exit 1
+bootstrap_root=${2:-/var/jb}
+if [ "$#" -gt 2 ]; then
+    printf 'Usage: sh %s [output-directory] [bootstrap-root]\n' "$0" >&2
+    exit 2
+fi
+for path in "$output_dir" "$bootstrap_root"; do
+    case "$path" in
+        /*) ;;
+        *) printf 'Expected an absolute path: %s\n' "$path" >&2; exit 2 ;;
+    esac
+done
+script_dir=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)
+mkdir -p "$output_dir"
 stamp=$(date -u '+%Y%m%dT%H%M%SZ')
-work_dir="$output_dir/dopamine-diagnostics-$stamp-$$"
-archive="$work_dir.tar.gz"
-mkdir -p "$work_dir/commands" "$work_dir/crashes" || exit 1
+staging=$(mktemp -d "$output_dir/.dopamine-diagnostics.XXXXXXXX")
+trap 'rm -rf "$staging"' 0
+trap 'exit 130' INT
+trap 'exit 143' TERM
+report="$staging/report"
+mkdir "$report" "$report/commands" "$report/crashes"
+status="$report/commands/status.txt"
+: > "$status"
 
 capture() {
-    name=$1
+    capture_name=$1
     shift
     if command -v "$1" >/dev/null 2>&1; then
-        "$@" >"$work_dir/commands/$name.txt" 2>&1
-        result=$?
-        printf '%s: exit %s\n' "$name" "$result" >>"$work_dir/commands/status.txt"
+        capture_result=0
+        "$@" >"$report/commands/$capture_name.txt" 2>&1 || capture_result=$?
+        printf '%s: exit %s\n' "$capture_name" "$capture_result" >>"$status"
     else
-        printf '%s: unavailable\n' "$name" >>"$work_dir/commands/status.txt"
+        printf '%s: unavailable\n' "$capture_name" >>"$status"
     fi
 }
 
 capture uname uname -a
+capture ios_build sysctl -n kern.osversion
 capture date date -u
 capture sw_vers sw_vers
 capture mounts mount
 capture processes ps aux
-capture packages dpkg-query -W -f='${Package}\t${Version}\t${Status}\n'
-capture package_audit dpkg --audit
-capture jailbreak_paths ls -ld /var/jb /var/jb/Applications /var/jb/Library/PreferenceBundles /var/jb/Library/PreferenceLoader/Preferences
-capture apps ls -la /var/jb/Applications
-capture preference_bundles ls -la /var/jb/Library/PreferenceBundles
-capture preference_entries ls -la /var/jb/Library/PreferenceLoader/Preferences
-capture recent_system_log log show --last 20m --style compact
+capture bootstrap sh "$script_dir/../Bootstrap/audit.sh" "$bootstrap_root"
+if [ "$bootstrap_root" = /var/jb ] && [ -x /var/jb/usr/bin/dpkg-query ]; then
+    capture packages /var/jb/usr/bin/dpkg-query -W -f='${Package}\t${Version}\t${Status}\n'
+    capture package_audit /var/jb/usr/bin/dpkg --audit
+fi
+if [ "${DOPAMINE_SKIP_UNIFIED_LOG:-0}" != 1 ]; then
+    capture recent_system_log log show --last 20m --style compact
+else
+    printf '%s\n' 'recent_system_log: skipped by caller' >>"$status"
+fi
 
 for source_dir in /var/mobile/Library/Logs/CrashReporter /Library/Logs/CrashReporter; do
-    if [ -d "$source_dir" ]; then
-        prefix=$(printf '%s' "$source_dir" | tr / _)
-        find "$source_dir" -type f \( -name '*.ips' -o -name '*.crash' -o -name '*.panic' -o -name 'panic-full*' \) -print >"$work_dir/commands/crash_files_${prefix}.txt" 2>&1
-        while IFS= read -r source_file; do
-            relative=${source_file#"$source_dir"/}
-            target="$work_dir/crashes/$prefix/$relative"
-            mkdir -p "$(dirname "$target")" || exit 1
-            cp -p "$source_file" "$target" 2>/dev/null || printf 'copy failed: %s\n' "$source_file" >>"$work_dir/commands/status.txt"
-        done <"$work_dir/commands/crash_files_${prefix}.txt"
+    label=$(printf '%s' "$source_dir" | tr / _)
+    if [ ! -d "$source_dir" ]; then
+        printf 'crash source missing or inaccessible: %s\n' "$source_dir" >>"$status"
+        continue
+    fi
+    destination="$report/crashes/$label"
+    mkdir "$destination"
+    if ! find "$source_dir" -type f \( -name '*.ips' -o -name '*.crash' -o -name '*.panic' -o -name 'panic-full*' \) \
+        -exec sh -c '
+            source_dir=$1
+            destination=$2
+            status=$3
+            shift 3
+            for source_file do
+                relative=${source_file#"$source_dir"/}
+                target="$destination/$relative"
+                if ! mkdir -p "$(dirname "$target")" || ! cp "$source_file" "$target"; then
+                    printf "copy failed: %s\n" "$source_file" >>"$status"
+                fi
+            done
+        ' sh "$source_dir" "$destination" "$status" {} + 2>>"$status"; then
+        printf 'failed to scan crash source: %s\n' "$source_dir" >>"$status"
     fi
 done
 
-( cd "$output_dir" && tar -czf "$archive" "$(basename "$work_dir")" ) || exit 1
-rm -rf "$work_dir"
+archive="$output_dir/dopamine-diagnostics-$stamp-${staging##*.}.tar.gz"
+tar -czf "$staging/report.tar.gz" -C "$staging" report
+ln "$staging/report.tar.gz" "$archive"
 printf '%s\n' "$archive"
