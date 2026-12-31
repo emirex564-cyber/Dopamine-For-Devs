@@ -1,0 +1,138 @@
+name: "Dopamine Terminus bootstrap CI"
+
+on:
+  push:
+    branches:
+      - "*"
+  pull_request:
+    branches:
+      - "*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TERMINUS_REPOSITORY: chpeagle7/Dopamine-Terminus
+  TERMINUS_REF: 93cf75da3b25b46dad0a7cdd8fe84e83f05a2a58
+
+jobs:
+  bootstrap-health:
+    name: Bootstrap and diagnostics
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout overlay
+        uses: actions/checkout@v4
+
+      - name: Checkout Terminus source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TERMINUS_REPOSITORY }}
+          ref: ${{ env.TERMINUS_REF }}
+          path: terminus
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply pinned bootstrap patch
+        run: |
+          set -euo pipefail
+          git -C terminus apply --check ../patches/bootstrap-stability.patch
+          git -C terminus apply --whitespace=nowarn ../patches/bootstrap-stability.patch
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential pkg-config libzstd-dev python3
+
+      - name: Run bootstrap tests
+        run: make -C terminus/Bootstrap test
+
+      - name: Run shell and Python checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          while IFS= read -r script; do sh -n "$script"; done < <(find terminus/Bootstrap terminus/Diagnostics terminus/Tests -type f -name '*.sh' -print)
+          python3 -m py_compile terminus/Diagnostics/panic_monitor.py terminus/Tests/test_panic_monitor.py
+          git -C terminus diff --check
+
+  build:
+    name: Build Dopamine IPA
+    needs: bootstrap-health
+    runs-on: macos-latest
+    steps:
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Checkout overlay
+        uses: actions/checkout@v4
+
+      - name: Checkout Terminus source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.TERMINUS_REPOSITORY }}
+          ref: ${{ env.TERMINUS_REF }}
+          path: terminus
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Apply pinned bootstrap patch
+        run: |
+          set -euo pipefail
+          git -C terminus apply --check ../patches/bootstrap-stability.patch
+          git -C terminus apply --whitespace=nowarn ../patches/bootstrap-stability.patch
+
+      - name: Install Procursus tools
+        uses: dhinakg/procursus-action@main
+        with:
+          packages: ldid findutils sed coreutils make
+
+      - name: Install host build dependencies
+        run: |
+          brew install make pkg-config zstd libarchive gnu-sed openssl
+          echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> "$GITHUB_ENV"
+
+      - name: Install Theos and SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export THEOS="$GITHUB_WORKSPACE/theos"
+          git clone --depth 1 --recurse-submodules https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+          curl --fail --silent --show-error --location             https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz             --output "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
+          tar -xJf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+
+      - name: Build trustcache
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/CRKatri/trustcache "$RUNNER_TEMP/trustcache"
+          cd "$RUNNER_TEMP/trustcache"
+          export CFLAGS="-I$(brew --prefix openssl)/include -arch arm64"
+          export LDFLAGS="-L$(brew --prefix openssl)/lib -arch arm64"
+          gmake -j"$(sysctl -n hw.logicalcpu)" OPENSSL=1
+          sudo cp trustcache /opt/procursus/bin/
+
+      - name: Download and validate Procursus bootstraps
+        run: |
+          set -euo pipefail
+          cd terminus/Application/Dopamine/Resources
+          ./download_bootstraps.sh
+
+      - name: Build IPA
+        run: |
+          set -euo pipefail
+          make -C terminus NIGHTLY=1
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dopamine-Terminus-bootstrap-stability
+          if-no-files-found: error
+          path: terminus/Application/Dopamine.ipa
