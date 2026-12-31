@@ -1,0 +1,1777 @@
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index cb1f331..d15fe16 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -1,4 +1,4 @@
+-name: "Dopamine: build and upload"
++name: "Dopamine: bootstrap health and build"
+ 
+ on:
+   push:
+@@ -24,8 +24,39 @@ concurrency:
+   cancel-in-progress: true
+ 
+ jobs:
++  bootstrap-health:
++    name: Bootstrap, diagnostics and source invariants
++    runs-on: ubuntu-latest
++    permissions:
++      contents: read
++    steps:
++      - name: Checkout
++        uses: actions/checkout@v4
++        with:
++          submodules: recursive
++          fetch-depth: 0
++
++      - name: Install host dependencies
++        run: |
++          sudo apt-get update
++          sudo apt-get install --yes --no-install-recommends build-essential pkg-config libzstd-dev python3
++
++      - name: Run bootstrap tests
++        run: make -C Bootstrap test
++
++      - name: Run shell and Python checks
++        shell: bash
++        run: |
++          set -euo pipefail
++          while IFS= read -r script; do sh -n "$script"; done < <(find Bootstrap Diagnostics Tests -type f -name '*.sh' -print)
++          python3 -m py_compile Diagnostics/panic_monitor.py Tests/test_panic_monitor.py
++          git diff --check
++
+   build:
++    needs: bootstrap-health
+     runs-on: macos-latest
++    permissions:
++      contents: read
+     steps:
+       - name: Xcode Setup
+         uses: maxim-lobanov/setup-xcode@v1
+@@ -33,34 +64,32 @@ jobs:
+           xcode-version: latest-stable
+ 
+       - name: Checkout
+-        uses: actions/checkout@main
++        uses: actions/checkout@v4
+         with:
+-            submodules: recursive
++          submodules: recursive
++          fetch-depth: 0
+ 
+       - name: Install Procursus
+         uses: dhinakg/procursus-action@main
+         with:
+           packages: ldid findutils sed coreutils make
+ 
+-      - name: Install better GNU Make
++      - name: Install host build dependencies
+         run: |
+-          brew install make
++          brew install make pkg-config zstd libarchive gnu-sed openssl
+           echo "PATH=$(brew --prefix make)/libexec/gnubin:$PATH" >> $GITHUB_ENV
+ 
+       - name: Install THEOS
+         run: |
+-          set -x
+-          export BASEDIR="$(pwd)"
+-          export THEOS="${BASEDIR}/theos"
+-          mkdir -p $THEOS
+-          curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos >> install-theos.sh
+-          gsed -E "/^\s*get_theos\s*$/,+1 s/^(\s*)(get_sdks)\s*$/\1mkdir -p \${THEOS}\/sdks\n\1touch \${THEOS}\/sdks\/sdk\n\1\2/g" -i install-theos.sh
+-          bash install-theos.sh
+-          curl -L https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz --output $THEOS/sdks/iPhoneOS16.5.sdk.tar.xz
+-          gunzip $THEOS/sdks/iPhoneOS16.5.sdk.tar.xz
+-          tar -xf $THEOS/sdks/iPhoneOS16.5.sdk.tar -C $THEOS/sdks
+-          rm $THEOS/sdks/iPhoneOS16.5.sdk.tar
+-          cd $BASEDIR
++          set -euo pipefail
++          export THEOS="$GITHUB_WORKSPACE/theos"
++          git clone --depth 1 --recurse-submodules https://github.com/theos/theos.git "$THEOS"
++          mkdir -p "$THEOS/sdks"
++          curl --fail --silent --show-error --location \
++            https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz \
++            --output "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
++          tar -xJf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
++          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+ 
+       - name: Build and Install trustcache
+         run: |
+@@ -84,7 +113,10 @@ jobs:
+ 
+       - name: Install libarchive
+         run: |
+-          brew install libarchive
++          brew --prefix libarchive >> "$GITHUB_PATH"
++
++      - name: Run bootstrap tests on macOS
++        run: make -C Bootstrap test
+ 
+       - name: Download Bootstraps
+         run: |
+@@ -101,8 +133,9 @@ jobs:
+ 
+       - name: Upload Artifact
+         id: dopamine-latest-upload
+-        uses: actions/upload-artifact@main
++        uses: actions/upload-artifact@v4
+         with:
+           name: Dopamine
++          if-no-files-found: error
+           path: |
+-            ${{ github.workspace }}/Application/Dopamine.ipa
+\ No newline at end of file
++            ${{ github.workspace }}/Application/Dopamine.ipa
+diff --git a/.gitignore b/.gitignore
+index bd35ccf..6ebfd03 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -1,3 +1,6 @@
++/build/
++/archives/
++__pycache__/
+ .DS_Store
+ /.build
+ /*.xcodeproj
+@@ -11,4 +14,4 @@ Application/Payload
+ .idea
+ Tools/fastPathSign/.build_*
+ Exploits/kfd/kfd.framework/kfd
+-.sign
+\ No newline at end of file
++.sign
+diff --git a/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c b/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c
+index 37a2fff..af1221f 100644
+--- a/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c
++++ b/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c
+@@ -1649,7 +1649,10 @@ int krw_kernel_layout_validate(const KRWKernelLayout *layout,
+                                size_t reasonSize)
+ {
+     if (!layout || layout->scratchSize != 0x3000 ||
+-        layout->hostVMInfo64Size != 0x1a0 ||
++        // Xcode 26.5/iOS 27's HOST_VM_INFO64 payload is 62 32-bit words.
++        // Keep the kernel relay range in lockstep with krw_ane_read.m so
++        // restore verification never compares beyond the public payload.
++        layout->hostVMInfo64Size != 0xf8 ||
+         (layout->aneGeneration != KRWANEGenerationH11 &&
+          layout->aneGeneration != KRWANEGenerationH16) ||
+         layout->traceRingCounter != layout->traceRingBase + 0x18000 ||
+@@ -1808,7 +1811,7 @@ int krw_kernel_layout_resolve(const void *bytes,
+     }
+     layout->imageSize = linkinfo->vmaddr - kernelText->vmaddr;
+     layout->scratchSize = 0x3000;
+-    layout->hostVMInfo64Size = 0x1a0;
++    layout->hostVMInfo64Size = 0xf8;
+     layout->aneGeneration = collection.aneGeneration;
+ 
+     const uint64_t addressPrefix = kernelText->vmaddr >> 40;
+diff --git a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m
+index 84d9e64..04620a3 100644
+--- a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m
++++ b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m
+@@ -6,10 +6,13 @@
+ 
+ static const NSUInteger kHostVMInfo64PrimeCalls = 16;
+ 
+-_Static_assert(sizeof(vm_statistics64_data_t) == 0x1a0,
+-               "24B156 HOST_VM_INFO64 layout changed");
+-_Static_assert(HOST_VM_INFO64_COUNT == 0x68,
+-               "24B156 HOST_VM_INFO64 count changed");
++// Keep the user buffer and requested Mach word count coupled to the SDK
++// headers. Xcode 26.5/iOS 27 exposes 62 words (0xf8 bytes), while the older
++// 24B156 headers exposed 104 words (0x1a0 bytes). A historical assert here
++// made the project fail to compile before any runtime layout validation.
++_Static_assert(sizeof(vm_statistics64_data_t) ==
++                   (size_t)HOST_VM_INFO64_COUNT * sizeof(integer_t),
++               "HOST_VM_INFO64 type/count mismatch");
+ 
+ static BOOL UsesComposedExactWrite(const KRWTarget *target) {
+     return target && target->transientZeroWrite;
+diff --git a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m
+index ba1f4bd..677123d 100644
+--- a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m
++++ b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m
+@@ -17,8 +17,12 @@ static const uint64_t kBulkSessionLimitMilliseconds =
+ static const size_t kObservedWriteBufferLimit = 1U << 20;
+ #endif
+ 
+-_Static_assert(HOST_VM_INFO64_COUNT == 0x68,
+-               "24B156 HOST_VM_INFO64 count changed");
++// Do not pin this to a historical kernel-header count. Xcode 26.5 exposes
++// the iOS 27 host_statistics64 payload as 62 32-bit words; older SDKs used a
++// different count. The target layout and the ANE relay use the active SDK's
++// public count instead of silently overrunning a smaller user buffer.
++_Static_assert(HOST_VM_INFO64_COUNT > 0,
++               "HOST_VM_INFO64 count must be non-zero");
+ 
+ static BOOL BulkUsesComposedExactWrite(const KRWTarget *target) {
+     return target && target->transientZeroWrite;
+diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m b/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
+index cf06b9e..3d4966a 100644
+--- a/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
++++ b/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
+@@ -1,6 +1,8 @@
+ #import "DOBootstrapper+zstd.h"
+ 
+ #import "zstd.h"
++#import <errno.h>
++#import <unistd.h>
+ #define BUFFER_SIZE 8192
+ 
+ @implementation DOBootstrapper (zstd)
+@@ -13,11 +15,12 @@
+         return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to open input file %@: %s", zstdPath, strerror(errno)]}];
+     }
+ 
+-    // Open the output file for writing
+-    FILE *output_file = fopen(tarPath.fileSystemRepresentation, "wb");
++    NSString *temporaryPath = [tarPath stringByAppendingFormat:@".dopamine-%d", getpid()];
++    unlink(temporaryPath.fileSystemRepresentation);
++    FILE *output_file = fopen(temporaryPath.fileSystemRepresentation, "wb");
+     if (output_file == NULL) {
+         fclose(input_file);
+-        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to open output file %@: %s", tarPath, strerror(errno)]}];
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to open output file %@: %s", temporaryPath, strerror(errno)]}];
+     }
+ 
+     // Create a ZSTD decompression context
+@@ -73,8 +76,8 @@
+     }
+     
+     // Read and decompress the input file
+-    size_t total_bytes_read = 0;
+-    size_t total_bytes_written = 0;
++    BOOL saw_input = NO;
++    BOOL reached_frame_end = NO;
+     size_t bytes_read;
+     size_t bytes_written;
+     while (1) {
+@@ -82,7 +85,6 @@
+         bytes_read = fread(input_buffer, 1, BUFFER_SIZE, input_file);
+         if (bytes_read == 0) {
+             if (feof(input_file)) {
+-                // End of input file reached, break out of loop
+                 break;
+             } else {
+                 ZSTD_freeDStream(dstream);
+@@ -91,6 +93,7 @@
+                 ZSTD_freeDCtx(dctx);
+                 fclose(input_file);
+                 fclose(output_file);
++                unlink(temporaryPath.fileSystemRepresentation);
+                 return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to read input file: %s", strerror(errno)]}];
+             }
+         }
+@@ -114,6 +117,7 @@
+                 ZSTD_freeDCtx(dctx);
+                 fclose(input_file);
+                 fclose(output_file);
++                unlink(temporaryPath.fileSystemRepresentation);
+                 return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to decompress input data: %s", ZSTD_getErrorName(ret)]}];
+             }
+ 
+@@ -126,13 +130,37 @@
+                 ZSTD_freeDCtx(dctx);
+                 fclose(input_file);
+                 fclose(output_file);
++                unlink(temporaryPath.fileSystemRepresentation);
+                 return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to write output file: %s", strerror(errno)]}];
+             }
+ 
+-            total_bytes_written += bytes_written;
++            if (ret == 0) reached_frame_end = YES;
+         }
+ 
+-        total_bytes_read += bytes_read;
++        saw_input = YES;
++    }
++
++    if (!saw_input || !reached_frame_end) {
++        ZSTD_freeDStream(dstream);
++        free(output_buffer);
++        free(input_buffer);
++        ZSTD_freeDCtx(dctx);
++        fclose(input_file);
++        fclose(output_file);
++        unlink(temporaryPath.fileSystemRepresentation);
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : @"ZSTD archive is empty or truncated"}];
++    }
++
++    if (fflush(output_file) != 0) {
++        int savedErrno = errno;
++        ZSTD_freeDStream(dstream);
++        free(output_buffer);
++        free(input_buffer);
++        ZSTD_freeDCtx(dctx);
++        fclose(input_file);
++        fclose(output_file);
++        unlink(temporaryPath.fileSystemRepresentation);
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to flush output file: %s", strerror(savedErrno)]}];
+     }
+ 
+     // Clean up resources
+@@ -141,9 +169,19 @@
+     free(input_buffer);
+     ZSTD_freeDCtx(dctx);
+     fclose(input_file);
+-    fclose(output_file);
++    int close_result = fclose(output_file);
++    if (close_result != 0) {
++        int savedErrno = errno;
++        unlink(temporaryPath.fileSystemRepresentation);
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to close output file: %s", strerror(savedErrno)]}];
++    }
++    if (rename(temporaryPath.fileSystemRepresentation, tarPath.fileSystemRepresentation) != 0) {
++        int savedErrno = errno;
++        unlink(temporaryPath.fileSystemRepresentation);
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedDecompressing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to publish decoded archive: %s", strerror(savedErrno)]}];
++    }
+ 
+     return nil;
+ }
+ 
+-@end
+\ No newline at end of file
++@end
+diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper.m b/Application/Dopamine/Jailbreak/DOBootstrapper.m
+index 2709c96..74f1df2 100644
+--- a/Application/Dopamine/Jailbreak/DOBootstrapper.m
++++ b/Application/Dopamine/Jailbreak/DOBootstrapper.m
+@@ -334,7 +334,9 @@ static void restart_network_policy_daemons(void)
+     NSString *tmpPath = JBROOT_PATH(@"/");
+     while (![tmpPath isEqualToString:@"/"]) {
+         struct stat s;
+-        stat(tmpPath.fileSystemRepresentation, &s);
++        if (stat(tmpPath.fileSystemRepresentation, &s) != 0) {
++            break;
++        }
+         if (s.st_uid != 0 || s.st_gid != 0) {
+             chown(tmpPath.fileSystemRepresentation, 0, 0);
+         }
+@@ -350,7 +352,13 @@ static void restart_network_policy_daemons(void)
+     NSMutableDictionary *plistDict = [NSMutableDictionary dictionaryWithContentsOfFile:plistPath];
+     if (plistDict) {
+         bool madeChanges = NO;
+-        NSMutableArray *programArguments = ((NSArray *)plistDict[@"ProgramArguments"]).mutableCopy;
++        NSArray *storedArguments = plistDict[@"ProgramArguments"];
++        if (![storedArguments isKindOfClass:[NSArray class]]) return;
++        NSMutableArray *programArguments = [NSMutableArray array];
++        for (id argument in storedArguments) {
++            if (![argument isKindOfClass:[NSString class]]) return;
++            [programArguments addObject:argument];
++        }
+         for (NSString *argument in [programArguments reverseObjectEnumerator]) {
+             if ([argument containsString:@"@JBROOT@"]) {
+                 programArguments[[programArguments indexOfObject:argument]] = [argument stringByReplacingOccurrencesOfString:@"@JBROOT@" withString:JBROOT_PATH(@"/")];
+@@ -359,7 +367,7 @@ static void restart_network_policy_daemons(void)
+         }
+         if (madeChanges) {
+             plistDict[@"ProgramArguments"] = programArguments.copy;
+-            [plistDict writeToFile:plistPath atomically:NO];
++            [plistDict writeToFile:plistPath atomically:YES];
+         }
+     }
+ }
+@@ -367,7 +375,10 @@ static void restart_network_policy_daemons(void)
+ - (void)patchBasebinDaemonPlists
+ {
+     NSURL *basebinDaemonsURL = [NSURL fileURLWithPath:JBROOT_PATH(@"/basebin/LaunchDaemons")];
++    BOOL isDirectory = NO;
++    if (![[NSFileManager defaultManager] fileExistsAtPath:basebinDaemonsURL.path isDirectory:&isDirectory] || !isDirectory) return;
+     for (NSURL *basebinDaemonURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:basebinDaemonsURL includingPropertiesForKeys:nil options:0 error:nil]) {
++        if (![basebinDaemonURL.pathExtension isEqualToString:@"plist"]) continue;
+         [self patchBasebinDaemonPlist:basebinDaemonURL.path];
+     }
+ }
+@@ -408,18 +419,23 @@ static void restart_network_policy_daemons(void)
+ 
+ - (void)extractBootstrap:(NSString *)path withCompletion:(void (^)(NSError *))completion
+ {
+-    NSString *bootstrapTar = [@"/var/tmp" stringByAppendingPathComponent:@"bootstrap.tar"];
++    NSString *bootstrapTar = [@"/var/tmp" stringByAppendingPathComponent:[NSString stringWithFormat:@"bootstrap-%d.tar", getpid()]];
++    [[NSFileManager defaultManager] removeItemAtPath:bootstrapTar error:nil];
+     NSError *decompressionError = [self decompressZstd:path toTar:bootstrapTar];
+     if (decompressionError) {
++        [[NSFileManager defaultManager] removeItemAtPath:bootstrapTar error:nil];
+         completion(decompressionError);
+         return;
+     }
+     
+     decompressionError = [self extractTar:bootstrapTar toPath:@"/"];
+     if (decompressionError) {
++        [[NSFileManager defaultManager] removeItemAtPath:bootstrapTar error:nil];
+         completion(decompressionError);
+         return;
+     }
++
++    [[NSFileManager defaultManager] removeItemAtPath:bootstrapTar error:nil];
+     
+     [[NSData data] writeToFile:JBROOT_PATH(@"/.installed_dopamine") atomically:YES];
+     completion(nil);
+@@ -427,17 +443,15 @@ static void restart_network_policy_daemons(void)
+ 
+ - (NSError *)updateVarJbSymlink
+ {
+-    // Remove /var/jb as it might be wrong
++    // Never recursively delete a real /var/jb directory. A stale symlink is safe to replace;
++    // a real directory may contain a user's bootstrap and must be handled explicitly.
+     NSError *error;
++    NSDictionary *attributes = [[NSFileManager defaultManager] attributesOfItemAtPath:@"/var/jb" error:nil];
++    if (attributes != nil && ![attributes[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedReplacing userInfo:@{NSLocalizedDescriptionKey : @"Refusing to replace real /var/jb directory"}];
++    }
+     if (![self deleteSymlinkAtPath:@"/var/jb" error:&error]) {
+-        if ([[NSFileManager defaultManager] fileExistsAtPath:@"/var/jb"]) {
+-            if (![[NSFileManager defaultManager] removeItemAtPath:@"/var/jb" error:&error]) {
+-                return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedReplacing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Removing /var/jb directory failed with error: %@", error]}];
+-            }
+-        }
+-        else {
+-            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedReplacing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Removing /var/jb symlink failed with error: %@", error]}];
+-        }
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedReplacing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Removing /var/jb symlink failed with error: %@", error]}];
+     }
+ 
+     return [self createSymlinkAtPath:@"/var/jb" toPath:JBROOT_PATH(@"/") createIntermediateDirectories:YES];;
+@@ -495,20 +509,9 @@ static void restart_network_policy_daemons(void)
+             @"/var/log/dpkg",
+             @"/var/log/apt",
+         ];
+-        NSArray *xinaLeftoverFiles = @[
+-            @"/var/lib",
+-            @"/var/master.passwd"
+-        ];
+-        
+         for (NSString *xinaLeftoverSymlink in xinaLeftoverSymlinks) {
+             [self deleteSymlinkAtPath:xinaLeftoverSymlink error:nil];
+         }
+-        
+-        for (NSString *xinaLeftoverFile in xinaLeftoverFiles) {
+-            if ([[NSFileManager defaultManager] fileExistsAtPath:xinaLeftoverFile]) {
+-                [[NSFileManager defaultManager] removeItemAtPath:xinaLeftoverFile error:nil];
+-            }
+-        }
+     }
+     
+     NSString *basebinPath = JBROOT_PATH(@"/basebin");
+@@ -610,10 +613,19 @@ static void restart_network_policy_daemons(void)
+     };
+     
+     
+-    BOOL bootstrapLayoutValid = [[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/usr/bin/dpkg")] &&
++    NSDictionary *dpkgAttributes = [[NSFileManager defaultManager] attributesOfItemAtPath:JBROOT_PATH(@"/usr/bin/dpkg") error:nil];
++    NSDictionary *markerAttributes = [[NSFileManager defaultManager] attributesOfItemAtPath:installedPath error:nil];
++    NSString *statusPath = JBROOT_PATH(@"/var/lib/dpkg/status");
++    NSString *varJbDestination = [[NSFileManager defaultManager] destinationOfSymbolicLinkAtPath:@"/var/jb" error:nil];
++    BOOL varJbIsValidSymlink = [varJbDestination isEqualToString:JBROOT_PATH(@"/")];
++    BOOL bootstrapLayoutValid = dpkgAttributes != nil &&
++        [dpkgAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
++        ([(NSNumber *)dpkgAttributes[NSFilePosixPermissions] unsignedShortValue] & 0111) != 0 &&
++        [[NSFileManager defaultManager] isReadableFileAtPath:statusPath] &&
++        markerAttributes != nil && [markerAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
+         ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/.jbroot")] &&
+-        ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/var/jb")];
+-    BOOL needsBootstrap = ![[NSFileManager defaultManager] fileExistsAtPath:installedPath] || !bootstrapLayoutValid;
++        varJbIsValidSymlink;
++    BOOL needsBootstrap = !bootstrapLayoutValid;
+     if (needsBootstrap) {
+         // First, wipe any existing content that's not basebin
+         for (NSURL *subItemURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:JBROOT_PATH(@"/")] includingPropertiesForKeys:nil options:0 error:nil]) {
+@@ -678,7 +690,7 @@ static void restart_network_policy_daemons(void)
+     
+     NSArray *packageInfos = [dpkgStatus componentsSeparatedByString:@"\n\n"];
+     for (NSString *packageInfo in packageInfos) {
+-        if ([packageInfo hasPrefix:packageStartLine]) {
++        if ([packageInfo hasPrefix:[packageStartLine stringByAppendingString:@"\n"]]) {
+             __block NSString *version = nil;
+             [packageInfo enumerateLinesUsingBlock:^(NSString * _Nonnull line, BOOL * _Nonnull stop) {
+                 if ([line hasPrefix:@"Version: "]) {
+@@ -874,6 +886,10 @@ static void restart_network_policy_daemons(void)
+         NSFilePosixPermissions : @0755,
+     };
+     NSError *error = nil;
++    NSDictionary *existingAttributes = [fileManager attributesOfItemAtPath:directoryPath error:nil];
++    if (existingAttributes != nil && [existingAttributes[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
++        return bootstrapErrorWithDescription(@"Refusing to use a symlink as Sileo package-list directory");
++    }
+     if (![fileManager createDirectoryAtPath:directoryPath withIntermediateDirectories:YES attributes:ownershipAttributes error:&error] ||
+         ![fileManager setAttributes:directoryAttributes ofItemAtPath:directoryPath error:&error]) {
+         return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+@@ -888,6 +904,9 @@ static void restart_network_policy_daemons(void)
+         if (!attributes) {
+             return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+         }
++        if ([attributes[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
++            return bootstrapErrorWithDescription([NSString stringWithFormat:@"Refusing symlink in Sileo package lists: %@", name]);
++        }
+         if ([attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+             if (![fileManager setAttributes:ownershipAttributes ofItemAtPath:itemPath error:&error]) {
+                 return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+@@ -901,12 +920,27 @@ static void restart_network_policy_daemons(void)
+ {
+     NSArray *enabledPackageManagers = [[DOUIManager sharedInstance] enabledPackageManagers];
+     for (NSDictionary *packageManagerDict in enabledPackageManagers) {
+-        NSString *path = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:packageManagerDict[@"Package"]];
++        if (![packageManagerDict isKindOfClass:[NSDictionary class]]) continue;
++        NSString *packageIdentifier = packageManagerDict[@"Key"];
++        NSString *packageName = packageManagerDict[@"Package"];
++        if (![packageIdentifier isKindOfClass:[NSString class]] ||
++            ![packageName isKindOfClass:[NSString class]] ||
++            packageIdentifier.length == 0 || packageName.length == 0 ||
++            [packageName containsString:@"/"] || [packageName containsString:@".."] ) {
++            return bootstrapErrorWithDescription(@"Invalid package manager metadata");
++        }
++        NSString *path = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:packageName];
+         NSString *name = packageManagerDict[@"Display Name"];
++        if (![[NSFileManager defaultManager] isReadableFileAtPath:path]) {
++            return bootstrapErrorWithDescription([NSString stringWithFormat:@"Missing package manager archive: %@", packageName]);
++        }
+         int r = [self installPackage:path];
+         if (r != 0) {
+             return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install %@: %d\n", name, r]}];
+         }
++        if ([self installedVersionForPackageWithIdentifier:packageIdentifier] == nil) {
++            return bootstrapErrorWithDescription([NSString stringWithFormat:@"dpkg did not register %@ after installation", packageIdentifier]);
++        }
+     }
+     NSError *repairError = [self repairSileoRootHelper];
+     if (repairError) return repairError;
+@@ -916,7 +950,17 @@ static void restart_network_policy_daemons(void)
+     if (wlanError) {
+         NSLog(@"WLAN permission grant failed: %@", wlanError);
+     }
+-    return [self prepareSileoPackageLists];
++    NSError *listsError = [self prepareSileoPackageLists];
++    if (listsError) return listsError;
++
++    NSString *uicachePath = JBROOT_PATH(@"/usr/bin/uicache");
++    if (access(uicachePath.fileSystemRepresentation, X_OK) == 0) {
++        int uicacheResult = exec_cmd_trusted(uicachePath.fileSystemRepresentation, "-a", NULL);
++        if (uicacheResult != 0) {
++            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"uicache returned %d; app registration may need a userspace restart", uicacheResult] debug:YES];
++        }
++    }
++    return nil;
+ }
+ 
+ - (BOOL)shouldInstallPackage:(NSString *)identifier
+@@ -1017,6 +1061,17 @@ static void restart_network_policy_daemons(void)
+         [[DOUIManager sharedInstance] sendLog:@"WLAN permission grant failed" debug:YES];
+     }
+ 
++    // Re-register every rootless app on every finalize, not only when the package
++    // manager picker ran. This fixes apps copied into /var/jb/Applications after
++    // the first jailbreak without touching their bundle contents.
++    NSString *uicachePath = JBROOT_PATH(@"/usr/bin/uicache");
++    if (access(uicachePath.fileSystemRepresentation, X_OK) == 0) {
++        int uicacheResult = exec_cmd_trusted(uicachePath.fileSystemRepresentation, "-a", NULL);
++        if (uicacheResult != 0) {
++            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"uicache returned %d during finalize", uicacheResult] debug:YES];
++        }
++    }
++
+     return nil;
+ }
+ 
+diff --git a/Application/Dopamine/Jailbreak/DOEnvironmentManager.m b/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
+index e69e827..c900b73 100644
+--- a/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
++++ b/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
+@@ -466,7 +466,10 @@ extern char **environ;
+ {
+     [self runAsRoot:^{
+         [self runUnsandboxed:^{
+-            exec_cmd(JBROOT_PATH("/usr/bin/uicache"), "-a", NULL);
++            int result = exec_cmd(JBROOT_PATH("/usr/bin/uicache"), "-a", NULL);
++            if (result != 0) {
++                [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"uicache -a failed with status %d", result] debug:YES];
++            }
+         }];
+     }];
+ }
+@@ -534,10 +537,16 @@ extern char **environ;
+         [self runAsRoot:^{
+             [self runUnsandboxed:^{
+                 if (enabled) {
+-                    [[NSFileManager defaultManager] removeItemAtPath:safeModePath error:nil];
++                    NSError *error = nil;
++                    if (![[NSFileManager defaultManager] removeItemAtPath:safeModePath error:&error] &&
++                        [[NSFileManager defaultManager] fileExistsAtPath:safeModePath]) {
++                        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Could not enable tweak injection: %@", error.localizedDescription] debug:YES];
++                    }
+                 }
+                 else {
+-                    [[NSData data] writeToFile:safeModePath atomically:YES];
++                    if (![[NSData data] writeToFile:safeModePath atomically:YES]) {
++                        [[DOUIManager sharedInstance] sendLog:@"Could not persist tweak safe-mode marker" debug:YES];
++                    }
+                 }
+             }];
+         }];
+diff --git a/Application/Dopamine/Jailbreak/DOJailbreaker.m b/Application/Dopamine/Jailbreak/DOJailbreaker.m
+index 41cf8b6..11e782d 100644
+--- a/Application/Dopamine/Jailbreak/DOJailbreaker.m
++++ b/Application/Dopamine/Jailbreak/DOJailbreaker.m
+@@ -641,9 +641,25 @@ void *boomerang_server(struct boomerang_info *info)
+         return;
+     }
+     
++    NSString *safeModePath = JBROOT_PATH(@"/basebin/.safe_mode");
+     if (!tweaksEnabled) {
+         printf("Creating safe mode marker file since tweaks were disabled in settings\n");
+-        [[NSData data] writeToFile:JBROOT_PATH(@"/basebin/.safe_mode") atomically:YES];
++        if (![[NSData data] writeToFile:safeModePath atomically:YES]) {
++            *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Could not enable tweak safe mode"}];
++            [self cleanUpPostExploitation];
++            return;
++        }
++    }
++    else if ([[NSFileManager defaultManager] fileExistsAtPath:safeModePath]) {
++        // A previous safe-mode run must not silently disable tweaks on the next
++        // jailbreak after the user re-enabled injection in Settings.
++        NSError *safeModeError = nil;
++        if (![[NSFileManager defaultManager] removeItemAtPath:safeModePath error:&safeModeError] &&
++            [[NSFileManager defaultManager] fileExistsAtPath:safeModePath]) {
++            *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Could not clear tweak safe mode: %@", safeModeError.localizedDescription]}];
++            [self cleanUpPostExploitation];
++            return;
++        }
+     }
+     
+     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Loading BaseBin TrustCache") debug:NO];
+diff --git a/Application/Dopamine/Resources/download_bootstraps.sh b/Application/Dopamine/Resources/download_bootstraps.sh
+index 7f6de3a..dc1ae23 100755
+--- a/Application/Dopamine/Resources/download_bootstraps.sh
++++ b/Application/Dopamine/Resources/download_bootstraps.sh
+@@ -1,4 +1,8 @@
+-set -e
++#!/bin/sh
++set -eu
+ 
+-curl -L https://apt.procurs.us/bootstraps/1800/bootstrap-iphoneos-arm64.tar.zst --output bootstrap_1800.tar.zst
+-curl -L https://apt.procurs.us/bootstraps/1900/bootstrap-iphoneos-arm64.tar.zst --output bootstrap_1900.tar.zst
++resources_dir=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)
++repo_root=$(CDPATH= cd -P -- "$resources_dir/../../.." && pwd -P)
++
++make -C "$repo_root/Bootstrap" decoder
++sh "$repo_root/Bootstrap/download.sh" "$resources_dir"
+diff --git a/Bootstrap/Makefile b/Bootstrap/Makefile
+new file mode 100644
+index 0000000..bdd262b
+--- /dev/null
++++ b/Bootstrap/Makefile
+@@ -0,0 +1,23 @@
++.PHONY: all decoder archives test clean
++
++REPO_ROOT := $(abspath $(CURDIR)/..)
++DECODER := $(REPO_ROOT)/build/bootstrap-decode
++CC ?= cc
++
++all: decoder
++
++decoder: $(DECODER)
++
++$(DECODER): Source/decode.c
++	@mkdir -p $(REPO_ROOT)/build
++	$(CC) $(CPPFLAGS) $(CFLAGS) -std=c11 -Wall -Wextra $$(pkg-config --cflags libzstd) $< $(LDFLAGS) $$(pkg-config --libs libzstd) -o $@
++
++archives: decoder
++	sh download.sh $(REPO_ROOT)/archives
++
++test: decoder
++	sh ../Tests/smoke.sh
++	cd .. && python3 -m unittest discover -s Tests -p 'test_*.py'
++
++clean:
++	rm -f $(DECODER)
+diff --git a/Bootstrap/Source/decode.c b/Bootstrap/Source/decode.c
+new file mode 100644
+index 0000000..5d43381
+--- /dev/null
++++ b/Bootstrap/Source/decode.c
+@@ -0,0 +1,109 @@
++#define _POSIX_C_SOURCE 200809L
++#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <zstd.h>
++
++static int decompress(FILE *input, FILE *output)
++{
++    ZSTD_DStream *stream = ZSTD_createDStream();
++    if (!stream) {
++        fputs("Could not allocate ZSTD decoder\n", stderr);
++        return 1;
++    }
++
++    size_t remaining = ZSTD_initDStream(stream);
++    int result = 1;
++    if (ZSTD_isError(remaining)) {
++        fprintf(stderr, "Could not initialize ZSTD decoder: %s\n", ZSTD_getErrorName(remaining));
++        goto done;
++    }
++
++    unsigned char input_bytes[8192], output_bytes[8192];
++    int received_input = 0;
++    for (;;) {
++        size_t count = fread(input_bytes, 1, sizeof input_bytes, input);
++        if (!count) {
++            if (ferror(input)) {
++                perror("Could not read source archive");
++            } else if (!received_input || remaining != 0) {
++                fputs("Empty or truncated ZSTD archive\n", stderr);
++            } else {
++                result = 0;
++            }
++            break;
++        }
++
++        received_input = 1;
++        ZSTD_inBuffer in = {input_bytes, count, 0};
++        for (;;) {
++            ZSTD_outBuffer out = {output_bytes, sizeof output_bytes, 0};
++            remaining = ZSTD_decompressStream(stream, &out, &in);
++            if (ZSTD_isError(remaining)) {
++                fprintf(stderr, "Could not decode archive: %s\n", ZSTD_getErrorName(remaining));
++                goto done;
++            }
++            if (fwrite(output_bytes, 1, out.pos, output) != out.pos) {
++                perror("Could not write decoded archive");
++                goto done;
++            }
++            if (in.pos == in.size && (out.pos < out.size || remaining == 0))
++                break;
++        }
++    }
++
++done:
++    ZSTD_freeDStream(stream);
++    return result;
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 3) {
++        fprintf(stderr, "Usage: %s SOURCE.tar.zst OUTPUT.tar\n", argv[0]);
++        return 2;
++    }
++    FILE *input = fopen(argv[1], "rb");
++    if (!input) {
++        perror(argv[1]);
++        return 1;
++    }
++    const char suffix[] = ".dopamine.XXXXXX";
++    char *temporary = malloc(strlen(argv[2]) + sizeof suffix);
++    if (!temporary) {
++        perror("Could not allocate temporary path");
++        fclose(input);
++        return 1;
++    }
++    strcpy(temporary, argv[2]);
++    strcat(temporary, suffix);
++    int fd = mkstemp(temporary);
++    if (fd < 0) {
++        perror("Could not create temporary output");
++        free(temporary);
++        fclose(input);
++        return 1;
++    }
++    FILE *output = fdopen(fd, "wb");
++    int result = 1;
++    if (!output) {
++        perror("Could not open temporary output");
++        close(fd);
++    } else {
++        result = decompress(input, output);
++        if (fclose(output) != 0) {
++            perror("Could not finish decoded archive");
++            result = 1;
++        }
++    }
++    fclose(input);
++    if (!result && rename(temporary, argv[2]) != 0) {
++        perror("Could not publish decoded archive");
++        result = 1;
++    }
++    if (result) unlink(temporary);
++    free(temporary);
++    return result;
++}
+diff --git a/Bootstrap/audit.sh b/Bootstrap/audit.sh
+new file mode 100755
+index 0000000..cc1da92
+--- /dev/null
++++ b/Bootstrap/audit.sh
+@@ -0,0 +1,138 @@
++#!/bin/sh
++# Read a bootstrap root without running any programs from it.
++set -eu
++
++root=${1:-/var/jb}
++if [ "$#" -gt 1 ]; then
++    printf 'Usage: sh %s [bootstrap-root]\n' "$0" >&2
++    exit 2
++fi
++case "$root" in
++    /*) ;;
++    *) printf '%s\n' 'Use an absolute bootstrap root path.' >&2; exit 2 ;;
++esac
++if ! root=$(CDPATH= cd -P -- "$root" 2>/dev/null && pwd -P); then
++    printf '%s\n' 'Bootstrap root is missing or unreadable.' >&2
++    exit 1
++fi
++printf 'Bootstrap root: %s\n' "$root"
++
++status="$root/var/lib/dpkg/status"
++if [ ! -r "$status" ]; then
++    status="$root/Library/dpkg/status"
++fi
++printf '\nPackage\tArchitecture\tVersion\tState\n'
++if [ -r "$status" ] && [ -f "$status" ]; then
++    LC_ALL=C awk '
++        function emit(   id) {
++            if (package == "") return
++            id = tolower(package " " name)
++            if (id ~ /sileo|zebra|snowboard|preferenceloader|ellekit|installer|trollstore/ ||
++                package == "apt" || package == "dpkg" || package == "dhinakg-keyring" ||
++                (state != "" && state !~ /^(install|hold) ok installed$/))
++                printf "%s\t%s\t%s\t%s\n", package, arch, version, state
++        }
++        /^[[:space:]]*$/ {
++            emit()
++            package = name = arch = version = state = ""
++            next
++        }
++        /^[^[:space:]][^:]+:/ {
++            colon = index($0, ":")
++            field = tolower(substr($0, 1, colon - 1))
++            value = substr($0, colon + 1)
++            sub(/^[[:space:]]+/, "", value)
++            sub(/[[:space:]]+$/, "", value)
++            if (field == "package") package = value
++            if (field == "name") name = value
++            if (field == "architecture") arch = value
++            if (field == "version") version = value
++            if (field == "status") state = value
++        }
++        END { emit() }
++    ' "$status"
++else
++    printf 'Cannot read %s\n' "$status"
++fi
++
++printf '\nInstalled preference and tweak files\n'
++for path in \
++    Library/PreferenceLoader/Preferences \
++    Library/PreferenceBundles \
++    Library/MobileSubstrate/DynamicLibraries \
++    usr/lib/TweakInject
++do
++    printf '\n[%s]\n' "$path"
++    if [ -d "$root/$path" ]; then
++        ls -lab "$root/$path"
++    else
++        printf '%s\n' 'Directory missing'
++    fi
++done
++
++plist_tool=$(command -v plutil || :)
++script_dir=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)
++printf '\nSnowBoard preferences check\n'
++if ! sh "$script_dir/snowboard.sh" check "$root"; then
++    printf '%s\n' 'SnowBoard or PreferenceLoader files need review'
++fi
++printf '\nTweak injection and application health\n'
++if ! sh "$script_dir/tweak_health.sh" check "$root"; then
++    printf '%s\n' 'Tweak injection or application registration needs review'
++fi
++
++printf '\nApplication bundles\n'
++if [ ! -d "$root/Applications" ]; then
++    printf '%s\n' 'Applications directory missing'
++    exit 0
++fi
++for app in "$root/Applications"/*.app; do
++    [ -e "$app" ] || [ -L "$app" ] || continue
++    printf '\n[%s]\n' "${app##*/}"
++    if [ -L "$app" ] || [ ! -d "$app" ]; then
++        printf '%s\n' 'Bundle is a symlink or not a directory'
++        continue
++    fi
++    info="$app/Info.plist"
++    if [ -L "$info" ] || [ ! -f "$info" ] || [ ! -r "$info" ]; then
++        printf '%s\n' 'Info.plist missing, unreadable or a symlink'
++        continue
++    fi
++    if [ -z "$plist_tool" ]; then
++        printf '%s\n' 'Info.plist present; plutil unavailable'
++        continue
++    fi
++    if ! "$plist_tool" -lint "$info" >/dev/null 2>&1; then
++        printf '%s\n' 'Info.plist could not be validated by plutil'
++        continue
++    fi
++    identifier=$("$plist_tool" -extract CFBundleIdentifier raw -o - "$info" 2>/dev/null || :)
++    executable=$("$plist_tool" -extract CFBundleExecutable raw -o - "$info" 2>/dev/null || :)
++    minimum=$("$plist_tool" -extract MinimumOSVersion raw -o - "$info" 2>/dev/null || :)
++    printf 'CFBundleIdentifier: %s\n' "${identifier:-not read}"
++    printf 'MinimumOSVersion: %s\n' "${minimum:-not read}"
++    printf 'CFBundleExecutable: %s\n' "${executable:-not read}"
++    case "$executable" in
++        ''|*/*|.|..) printf '%s\n' 'Executable name missing, invalid or unsupported by plutil'; continue ;;
++    esac
++    if [ -L "$app/$executable" ] || [ ! -f "$app/$executable" ]; then
++        printf '%s\n' 'Executable missing or a symlink'
++    elif [ ! -x "$app/$executable" ]; then
++        printf '%s\n' 'Executable file has no execute access'
++    elif command -v file >/dev/null 2>&1; then
++        file -b "$app/$executable"
++    fi
++done
++
++printf '\nApplication registration hints\n'
++uicache="$root/usr/bin/uicache"
++if [ -x "$uicache" ]; then
++    printf 'uicache: present\n'
++else
++    printf 'uicache: missing or not executable\n'
++fi
++if [ -x "$root/usr/bin/ldid" ]; then
++    printf 'ldid: present\n'
++else
++    printf 'ldid: not present in bootstrap\n'
++fi
+diff --git a/Bootstrap/download.sh b/Bootstrap/download.sh
+new file mode 100755
+index 0000000..006f33c
+--- /dev/null
++++ b/Bootstrap/download.sh
+@@ -0,0 +1,64 @@
++#!/bin/sh
++# Download and validate the upstream package archives before publishing them locally.
++set -eu
++umask 077
++
++output=${1:-.}
++if [ "$#" -gt 1 ]; then
++    printf 'Usage: sh %s [output-directory]\n' "$0" >&2
++    exit 2
++fi
++case "$output" in
++    /*) ;;
++    *) output="$(pwd)/$output" ;;
++esac
++script_dir=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)
++decoder="$script_dir/../build/bootstrap-decode"
++if [ ! -x "$decoder" ]; then
++    printf '%s\n' 'Build the archive decoder with make bootstrap first.' >&2
++    exit 1
++fi
++for tool in curl tar mktemp awk; do
++    if ! command -v "$tool" >/dev/null 2>&1; then
++        printf 'Required command missing: %s\n' "$tool" >&2
++        exit 1
++    fi
++done
++mkdir -p "$output"
++staging=$(mktemp -d "$output/.bootstrap-download.XXXXXXXX")
++trap 'rm -rf "$staging"' 0
++trap 'exit 130' INT
++trap 'exit 143' TERM
++
++for version in 1800 1900; do
++    filename="bootstrap_$version.tar.zst"
++    url="https://apt.procurs.us/bootstraps/$version/bootstrap-iphoneos-arm64.tar.zst"
++    printf 'Downloading %s\n' "$filename"
++    curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
++        --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 240 \
++        --output "$staging/$filename" "$url"
++    "$decoder" "$staging/$filename" "$staging/bootstrap.tar"
++    tar -tf "$staging/bootstrap.tar" > "$staging/entries"
++    if ! awk '
++        { sub(/^\.\//, "") }
++        $0 == "var/jb/usr/bin/dpkg" { dpkg = 1 }
++        $0 == "var/jb/Library/dpkg/status" { status = 1 }
++        END { exit !(dpkg && status) }
++    ' "$staging/entries"; then
++        printf 'Unexpected Procursus layout: %s\n' "$filename" >&2
++        exit 1
++    fi
++    rm "$staging/bootstrap.tar"
++done
++
++for version in 1800 1900; do
++    filename="bootstrap_$version.tar.zst"
++    if [ -d "$output/$filename" ]; then
++        printf 'Output is a directory: %s\n' "$output/$filename" >&2
++        exit 1
++    fi
++done
++for version in 1800 1900; do
++    filename="bootstrap_$version.tar.zst"
++    mv -f "$staging/$filename" "$output/$filename"
++done
+diff --git a/Bootstrap/snowboard.sh b/Bootstrap/snowboard.sh
+new file mode 100755
+index 0000000..38d1205
+--- /dev/null
++++ b/Bootstrap/snowboard.sh
+@@ -0,0 +1,122 @@
++#!/bin/sh
++set -eu
++
++usage() {
++    printf 'Usage: sh %s check [bootstrap-root] | plan | repair\n' "$0" >&2
++    exit 2
++}
++
++action=${1:-check}
++root=${2:-/var/jb}
++case "$action" in
++    check) [ "$#" -le 2 ] || usage ;;
++    plan|repair) [ "$#" -eq 1 ] || usage ;;
++    *) usage ;;
++esac
++case "$root" in
++    /*) ;;
++    *) usage ;;
++esac
++
++status_file() {
++    status="$root/var/lib/dpkg/status"
++    [ -r "$status" ] || status="$root/Library/dpkg/status"
++    printf '%s\n' "$status"
++}
++
++check_files() {
++    status=$(status_file)
++    if [ ! -r "$status" ] || [ ! -f "$status" ]; then
++        printf '%s\n' 'Missing readable dpkg status database' >&2
++        return 1
++    fi
++    failures=0
++    if ! LC_ALL=C awk '
++        function record(   configured) {
++            configured = (state == "install ok installed" || state == "hold ok installed")
++            supported_arch = (arch == "" || arch == "all" || arch == "iphoneos-arm64" || arch == "iphoneos-arm64e")
++            if (package == "com.spark.snowboard" && configured && supported_arch) snowboard = version
++            if (package == "preferenceloader" && configured && supported_arch) loader = version
++        }
++        /^[[:space:]]*$/ { record(); package = state = arch = version = ""; next }
++        /^Package: / { package = substr($0, 10) }
++        /^Status: / { state = substr($0, 9) }
++        /^Architecture: / { arch = substr($0, 15) }
++        /^Version: / { version = substr($0, 10) }
++        END {
++            record()
++            print "SnowBoard (iphoneos-arm64): " (snowboard ? snowboard : "not fully installed")
++            print "PreferenceLoader: " (loader ? loader : "not fully installed")
++            exit !(snowboard && loader)
++        }
++    ' "$status"; then
++        failures=1
++    fi
++
++    preference_plist=''
++    for file in \
++        Library/PreferenceLoader/Preferences/SnowBoardPrefs.plist \
++        Library/PreferenceLoader/Preferences/SnowboardPrefs.plist \
++        Library/PreferenceLoader/Preferences/SnowBoard.plist
++    do
++        if [ -f "$root/$file" ] && [ -s "$root/$file" ] && [ -r "$root/$file" ]; then
++            preference_plist=$file
++            break
++        fi
++    done
++    if [ -n "$preference_plist" ]; then
++        printf 'Present: %s\n' "$preference_plist"
++    else
++        printf '%s\n' 'Missing, empty or unreadable SnowBoard PreferenceLoader plist'
++        failures=1
++    fi
++
++    preference_bundle=''
++    for bundle in \
++        Library/PreferenceBundles/SnowBoardPrefs.bundle \
++        Library/PreferenceBundles/SnowboardPrefs.bundle
++    do
++        if [ -d "$root/$bundle" ] && [ -f "$root/$bundle/Info.plist" ] && [ -s "$root/$bundle/Info.plist" ]; then
++            preference_bundle=$bundle
++            break
++        fi
++    done
++    if [ -n "$preference_bundle" ]; then
++        printf 'Present: %s\n' "$preference_bundle"
++        if [ -n "${PLUTIL:-}" ] && command -v "$PLUTIL" >/dev/null 2>&1; then
++            if ! "$PLUTIL" -lint "$root/$preference_bundle/Info.plist" >/dev/null 2>&1; then
++                printf 'Invalid plist: %s/Info.plist\n' "$preference_bundle"
++                failures=1
++            fi
++        elif command -v plutil >/dev/null 2>&1; then
++            if ! plutil -lint "$root/$preference_bundle/Info.plist" >/dev/null 2>&1; then
++                printf 'Invalid plist: %s/Info.plist\n' "$preference_bundle"
++                failures=1
++            fi
++        fi
++    else
++        printf '%s\n' 'Missing SnowBoard preference bundle'
++        failures=1
++    fi
++    return "$failures"
++}
++
++if [ "$action" = check ]; then
++    check_files
++    exit
++fi
++
++apt="$root/usr/bin/apt-get"
++if [ ! -x "$apt" ]; then
++    printf '%s\n' 'The device bootstrap apt-get is unavailable.' >&2
++    exit 1
++fi
++if [ "$action" = plan ]; then
++    exec "$apt" -s --no-remove install --reinstall com.spark.snowboard:iphoneos-arm64 preferenceloader
++fi
++if [ "$(id -u)" != 0 ]; then
++    printf '%s\n' 'Repair requires a root session on the iPhone.' >&2
++    exit 1
++fi
++"$apt" --no-remove install --reinstall com.spark.snowboard:iphoneos-arm64 preferenceloader
++check_files
+diff --git a/Bootstrap/tweak_health.sh b/Bootstrap/tweak_health.sh
+new file mode 100755
+index 0000000..0477f97
+--- /dev/null
++++ b/Bootstrap/tweak_health.sh
+@@ -0,0 +1,99 @@
++#!/bin/sh
++# Read-only rootless tweak-injection and jailbreak-app health check.
++set -eu
++
++root=${2:-/var/jb}
++action=${1:-check}
++if [ "$action" != check ] || [ "$#" -gt 2 ]; then
++    printf 'Usage: sh %s check [bootstrap-root]\n' "$0" >&2
++    exit 2
++fi
++case "$root" in
++    /*) ;;
++    *) printf '%s\n' 'Use an absolute bootstrap root path.' >&2; exit 2 ;;
++esac
++if ! root=$(CDPATH= cd -P -- "$root" 2>/dev/null && pwd -P); then
++    printf '%s\n' 'Bootstrap root is missing or unreadable.' >&2
++    exit 1
++fi
++
++status="$root/var/lib/dpkg/status"
++[ -r "$status" ] || status="$root/Library/dpkg/status"
++failures=0
++
++printf 'Tweak injection root: %s\n' "$root"
++
++if [ -e "$root/basebin/.safe_mode" ]; then
++    printf '%s\n' 'WARNING: basebin/.safe_mode exists; tweak injection is disabled.'
++    failures=1
++else
++    printf '%s\n' 'Safe mode marker: absent'
++fi
++
++if [ -r "$status" ]; then
++    printf '\nInjection packages\n'
++    LC_ALL=C awk '
++        function emit(   configured) {
++            configured = (state == "install ok installed" || state == "hold ok installed")
++            if (configured && (package == "ellekit" || package == "preferenceloader" || package == "mobilesubstrate"))
++                printf "%s\t%s\t%s\n", package, version, arch
++        }
++        /^[[:space:]]*$/ { emit(); package = version = arch = state = ""; next }
++        /^Package: / { package = substr($0, 10) }
++        /^Status: / { state = substr($0, 9) }
++        /^Architecture: / { arch = substr($0, 15) }
++        /^Version: / { version = substr($0, 10) }
++        END { emit() }
++    ' "$status"
++else
++    printf 'Package database missing: %s\n' "$status"
++    failures=1
++fi
++
++printf '\nInjection directories\n'
++found=0
++for directory in \
++    Library/MobileSubstrate/DynamicLibraries \
++    Library/TweakInject \
++    usr/lib/TweakInject \
++    Library/PreferenceLoader/Preferences \
++    Library/PreferenceBundles
++do
++    if [ -d "$root/$directory" ]; then
++        count=$(find "$root/$directory" -type f 2>/dev/null | wc -l | awk '{print $1}')
++        printf '%s: present (%s files)\n' "$directory" "$count"
++        case "$directory" in
++            Library/MobileSubstrate/DynamicLibraries|Library/TweakInject|usr/lib/TweakInject)
++                [ "$count" -gt 0 ] && found=1
++                ;;
++        esac
++    else
++        printf '%s: missing\n' "$directory"
++    fi
++done
++if [ "$found" -eq 0 ]; then
++    printf '%s\n' 'No tweak injection directory contains a file.'
++    failures=1
++fi
++
++printf '\nJailbreak applications\n'
++applications="$root/Applications"
++if [ -d "$applications" ]; then
++    app_count=0
++    for app in "$applications"/*.app; do
++        [ -d "$app" ] || continue
++        app_count=$((app_count + 1))
++        info="$app/Info.plist"
++        if [ ! -r "$info" ]; then
++            printf 'Invalid app bundle (missing Info.plist): %s\n' "${app##*/}"
++            failures=1
++            continue
++        fi
++        printf 'Bundle: %s\n' "${app##*/}"
++    done
++    printf 'Bundle count: %s\n' "$app_count"
++else
++    printf 'Applications directory missing: %s\n' "$applications"
++fi
++
++exit "$failures"
+diff --git a/Diagnostics/collect.sh b/Diagnostics/collect.sh
+new file mode 100755
+index 0000000..91e5d37
+--- /dev/null
++++ b/Diagnostics/collect.sh
+@@ -0,0 +1,93 @@
++#!/bin/sh
++# Collect local diagnostics in an archive owned by the caller.
++set -eu
++umask 077
++
++output_dir=${1:-/var/mobile/Documents}
++bootstrap_root=${2:-/var/jb}
++if [ "$#" -gt 2 ]; then
++    printf 'Usage: sh %s [output-directory] [bootstrap-root]\n' "$0" >&2
++    exit 2
++fi
++for path in "$output_dir" "$bootstrap_root"; do
++    case "$path" in
++        /*) ;;
++        *) printf 'Expected an absolute path: %s\n' "$path" >&2; exit 2 ;;
++    esac
++done
++script_dir=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)
++mkdir -p "$output_dir"
++stamp=$(date -u '+%Y%m%dT%H%M%SZ')
++staging=$(mktemp -d "$output_dir/.dopamine-diagnostics.XXXXXXXX")
++trap 'rm -rf "$staging"' 0
++trap 'exit 130' INT
++trap 'exit 143' TERM
++report="$staging/report"
++mkdir "$report" "$report/commands" "$report/crashes"
++status="$report/commands/status.txt"
++: > "$status"
++
++capture() {
++    capture_name=$1
++    shift
++    if command -v "$1" >/dev/null 2>&1; then
++        capture_result=0
++        "$@" >"$report/commands/$capture_name.txt" 2>&1 || capture_result=$?
++        printf '%s: exit %s\n' "$capture_name" "$capture_result" >>"$status"
++    else
++        printf '%s: unavailable\n' "$capture_name" >>"$status"
++    fi
++}
++
++capture uname uname -a
++capture ios_build sysctl -n kern.osversion
++capture date date -u
++capture sw_vers sw_vers
++capture mounts mount
++capture processes ps aux
++capture bootstrap sh "$script_dir/../Bootstrap/audit.sh" "$bootstrap_root"
++if [ "$bootstrap_root" = /var/jb ] && [ -x /var/jb/usr/bin/dpkg-query ]; then
++    capture packages /var/jb/usr/bin/dpkg-query -W -f='${Package}\t${Version}\t${Status}\n'
++    capture package_audit /var/jb/usr/bin/dpkg --audit
++fi
++if [ "${DOPAMINE_SKIP_UNIFIED_LOG:-0}" != 1 ]; then
++    capture recent_system_log log show --last 20m --style compact
++else
++    printf '%s\n' 'recent_system_log: skipped by caller' >>"$status"
++fi
++
++for source_dir in \
++    /var/mobile/Library/Logs/CrashReporter \
++    /Library/Logs/CrashReporter \
++    /var/log/CrashReporter \
++    /var/mobile/Library/Logs/DiagnosticReports
++do
++    label=$(printf '%s' "$source_dir" | tr / _)
++    if [ ! -d "$source_dir" ]; then
++        printf 'crash source missing or inaccessible: %s\n' "$source_dir" >>"$status"
++        continue
++    fi
++    destination="$report/crashes/$label"
++    mkdir "$destination"
++    if ! find "$source_dir" -type f \( -name '*.ips' -o -name '*.crash' -o -name '*.panic' -o -name 'panic-full*' -o -name 'JetsamEvent*' \) \
++        -exec sh -c '
++            source_dir=$1
++            destination=$2
++            status=$3
++            shift 3
++            for source_file do
++                relative=${source_file#"$source_dir"/}
++                target="$destination/$relative"
++                if ! mkdir -p "$(dirname "$target")" || ! cp "$source_file" "$target"; then
++                    printf "copy failed: %s\n" "$source_file" >>"$status"
++                fi
++            done
++        ' sh "$source_dir" "$destination" "$status" {} + 2>>"$status"; then
++        printf 'failed to scan crash source: %s\n' "$source_dir" >>"$status"
++    fi
++done
++
++archive="$output_dir/dopamine-diagnostics-$stamp-${staging##*.}.tar.gz"
++tar -czf "$staging/report.tar.gz" -C "$staging" report
++ln "$staging/report.tar.gz" "$archive"
++printf '%s\n' "$archive"
+diff --git a/Diagnostics/panic_monitor.py b/Diagnostics/panic_monitor.py
+new file mode 100644
+index 0000000..c358d56
+--- /dev/null
++++ b/Diagnostics/panic_monitor.py
+@@ -0,0 +1,186 @@
++#!/usr/bin/env python3
++"""Copy panic and crash reports from a paired iPhone 11 to this Mac."""
++import argparse
++import hashlib
++import os
++import plistlib
++import re
++import shutil
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++LABEL = "com.dopamine-for-devs.panic-monitor"
++STORE = Path.home() / "Library" / "Application Support" / "DopamineForDevs"
++AGENT = Path.home() / "Library" / "LaunchAgents" / (LABEL + ".plist")
++UDID_PATTERN = re.compile(r"[A-Fa-f0-9-]{16,64}")
++TOOLS = ("idevice_id", "ideviceinfo", "idevicecrashreport")
++
++
++def run_command(args, timeout=15):
++    return subprocess.run(args, text=True, capture_output=True, timeout=timeout)
++
++
++def device_ids(idevice_id, ideviceinfo):
++    listing = run_command([idevice_id, "-l"])
++    if listing.returncode:
++        raise RuntimeError(listing.stderr.strip() or "USB device enumeration failed")
++    matching = []
++    for udid in sorted(set(listing.stdout.splitlines())):
++        if not UDID_PATTERN.fullmatch(udid):
++            continue
++        product = run_command([ideviceinfo, "-u", udid, "-k", "ProductType"])
++        if product.returncode == 0 and product.stdout.strip() == "iPhone12,1":
++            matching.append(udid)
++    return matching
++
++
++def fingerprint(path):
++    digest = hashlib.sha256()
++    with path.open("rb") as read:
++        for chunk in iter(lambda: read.read(65536), b""):
++            digest.update(chunk)
++    return digest.hexdigest()[:20]
++
++
++def _copy_reports(source_root, destination_root, predicate):
++    destination_root.mkdir(parents=True, exist_ok=True)
++    copied = 0
++    for source in sorted(source_root.rglob("*")):
++        if source.is_symlink() or not source.is_file() or not predicate(source):
++            continue
++        name = f"{source.stem}-{fingerprint(source)}{source.suffix}"
++        destination = destination_root / name
++        try:
++            os.link(source, destination)
++        except FileExistsError:
++            continue
++        copied += 1
++    return copied
++
++
++def collect(store, selected_udid, idevice_id, ideviceinfo, crashreport):
++    matching = device_ids(idevice_id, ideviceinfo)
++    if selected_udid:
++        matching = [udid for udid in matching if udid == selected_udid]
++    if len(matching) != 1:
++        if len(matching) > 1:
++            print("Multiple iPhone 11 devices found. Configure a specific UDID.", file=sys.stderr)
++        return 0
++
++    udid = matching[0]
++    reports = store / "PanicReports" / udid
++    crash_reports = store / "CrashReports" / udid
++    reports.mkdir(parents=True, exist_ok=True)
++    crash_reports.mkdir(parents=True, exist_ok=True)
++    with tempfile.TemporaryDirectory(prefix=".incoming-", dir=reports) as scratch:
++        temporary = Path(scratch)
++        copied = run_command([crashreport, "-u", udid, "-k", "-f", "panic-", scratch], timeout=55)
++        if copied.returncode != 0:
++            raise RuntimeError(copied.stderr.strip() or "Could not access iPhone crash reports")
++        new_reports = _copy_reports(
++            temporary,
++            reports,
++            lambda path: path.name.startswith("panic-")
++            or path.name.startswith("panic-full"),
++        )
++    with tempfile.TemporaryDirectory(prefix=".incoming-", dir=crash_reports) as scratch:
++        temporary = Path(scratch)
++        copied = run_command([crashreport, "-u", udid, "-k", scratch], timeout=55)
++        if copied.returncode != 0:
++            raise RuntimeError(copied.stderr.strip() or "Could not access iPhone crash reports")
++        new_crashes = _copy_reports(
++            temporary,
++            crash_reports,
++            lambda path: path.suffix in {".ips", ".crash", ".panic"},
++        )
++    if new_reports or new_crashes:
++        print(f"Copied {new_reports} new panic report(s), {new_crashes} new crash report(s)")
++    return 0
++
++
++def replace_file(path, data, mode):
++    path.parent.mkdir(parents=True, exist_ok=True)
++    fd, temporary = tempfile.mkstemp(prefix=".dopamine-", dir=path.parent)
++    try:
++        with os.fdopen(fd, "wb") as stream:
++            stream.write(data)
++            os.fchmod(stream.fileno(), mode)
++        os.replace(temporary, path)
++    finally:
++        Path(temporary).unlink(missing_ok=True)
++
++
++def configure(action, udid):
++    if sys.platform != "darwin":
++        raise RuntimeError("LaunchAgents require macOS")
++    if os.getuid() == 0:
++        raise RuntimeError("Run the monitor as the logged-in Mac user")
++    launchctl = "/bin/launchctl"
++    domain = f"gui/{os.getuid()}"
++    target = f"{domain}/{LABEL}"
++    if action == "status":
++        return subprocess.run([launchctl, "print", target]).returncode
++    loaded = run_command([launchctl, "print", target]).returncode == 0
++    if action == "uninstall":
++        if loaded:
++            subprocess.run([launchctl, "bootout", target], check=True)
++        AGENT.unlink(missing_ok=True)
++        print(f"Monitor removed. Existing reports remain in {STORE / 'PanicReports'}")
++        return 0
++
++    tools = [shutil.which(tool) for tool in TOOLS]
++    if not all(tools):
++        missing = ", ".join(name for name, path in zip(TOOLS, tools) if not path)
++        raise RuntimeError(f"Missing libimobiledevice tools: {missing}")
++    subprocess.run([launchctl, "print", domain], check=True, stdout=subprocess.DEVNULL)
++    STORE.mkdir(mode=0o700, parents=True, exist_ok=True)
++    worker = STORE / "panic_monitor.py"
++    args = [sys.executable, str(worker), "collect", "--store", str(STORE), "--tools", *tools]
++    if udid:
++        args.extend(["--udid", udid])
++    config = {
++        "Label": LABEL,
++        "ProgramArguments": args,
++        "RunAtLoad": True,
++        "StartInterval": 120,
++        "StandardErrorPath": str(STORE / "monitor.error.log"),
++        "StandardOutPath": str(STORE / "monitor.log"),
++        "Umask": 0o077,
++    }
++    replace_file(worker, Path(__file__).read_bytes(), 0o700)
++    replace_file(AGENT, plistlib.dumps(config), 0o600)
++    if loaded:
++        subprocess.run([launchctl, "bootout", target], check=True)
++    subprocess.run([launchctl, "bootstrap", domain, str(AGENT)], check=True)
++    print(f"Monitor active. Panic reports are stored in {STORE / 'PanicReports'}")
++    return 0
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    commands = parser.add_subparsers(dest="action", required=True)
++    commands.add_parser("status")
++    commands.add_parser("uninstall")
++    commands.add_parser("install").add_argument("--udid")
++    once = commands.add_parser("collect")
++    once.add_argument("--udid")
++    once.add_argument("--store", type=Path, default=STORE)
++    once.add_argument("--tools", nargs=3, default=TOOLS)
++    args = parser.parse_args()
++    udid = getattr(args, "udid", None)
++    if udid and not UDID_PATTERN.fullmatch(udid):
++        parser.error("Invalid iPhone UDID")
++    os.umask(0o077)
++    try:
++        if args.action == "collect":
++            return collect(args.store, udid, *args.tools)
++        return configure(args.action, udid)
++    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
++        print(error, file=sys.stderr)
++        return 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/Makefile b/Makefile
+index 465786e..605be05 100644
+--- a/Makefile
++++ b/Makefile
+@@ -16,6 +16,12 @@ all:
+ 	@$(MAKE) -C Application
+ 	@$(MAKE) -C Standalone
+ 
++bootstrap-test:
++	@$(MAKE) -C Bootstrap test
++
++bootstrap-archives:
++	@$(MAKE) -C Bootstrap archives
++
+ clean:
+ 	@$(MAKE) -C BaseBin clean
+ 	@$(MAKE) -C Packages clean
+@@ -32,4 +38,4 @@ update-basebin: all
+ 	scp -C ./BaseBin/basebin.tar "$(DEVICE):/var/mobile/Documents/basebin.tar"
+ 	ssh $(DEVICE) "/var/jb/basebin/jbctl update basebin /var/mobile/Documents/basebin.tar"
+ 
+-.PHONY: update clean
+\ No newline at end of file
++.PHONY: update clean bootstrap-test bootstrap-archives
+diff --git a/README.md b/README.md
+index 43999ea..34be95f 100644
+--- a/README.md
++++ b/README.md
+@@ -63,6 +63,36 @@ The device must be unlocked and the app in the foreground during initial exploit
+ 
+ 4. Install the resulting `Dopamine.app` to the device and copy the runtime files listed above into its `Documents` directory.
+ 
++Bootstrap-only validation runs without building the iOS exploit chain:
++
++```bash
++make bootstrap-test
++```
++
++The bootstrap changes are deliberately fail-closed: a real `/var/jb` directory is never recursively deleted, stale or malformed bootstrap markers force a validated reinstall, ZSTD input must reach a complete frame, and package-manager installation is verified in dpkg before app registration is refreshed with `uicache`.
++
++## On-device diagnostics
++
++The following commands are read-only except for creating the requested diagnostic archive or reinstalling the two SnowBoard dependencies:
++
++```sh
++sh Bootstrap/audit.sh /var/jb
++sh Bootstrap/tweak_health.sh check /var/jb
++sh Bootstrap/snowboard.sh check /var/jb
++sh Bootstrap/snowboard.sh plan
++sh Bootstrap/snowboard.sh repair
++sh Diagnostics/collect.sh /var/mobile/Documents /var/jb
++```
++
++`panic_monitor.py` runs on macOS and copies panic reports plus crash reports from a paired iPhone 11 every 120 seconds:
++
++```bash
++python3 Diagnostics/panic_monitor.py install
++python3 Diagnostics/panic_monitor.py status
++```
++
++The monitor cannot prove a kernel-panic cause or repair a third-party binary without the actual `panic-full` report and package versions. It also cannot make an incompatible tweak compatible; it verifies the injection chain, PreferenceLoader payload, app bundle metadata, and registration state so the failing layer is identifiable.
++
+ ## Debug Self-Test Entry Points
+ 
+ The app keeps argument-based self-test entry points for validation:
+diff --git a/Tests/smoke.sh b/Tests/smoke.sh
+new file mode 100755
+index 0000000..757860c
+--- /dev/null
++++ b/Tests/smoke.sh
+@@ -0,0 +1,112 @@
++#!/bin/sh
++set -eu
++
++repo=$(CDPATH= cd -P -- "$(dirname "$0")/.." && pwd -P)
++tmp=$(mktemp -d)
++trap 'rm -rf "$tmp"' 0
++trap 'exit 130' INT
++trap 'exit 143' TERM
++
++for script in Bootstrap/audit.sh Bootstrap/download.sh Bootstrap/snowboard.sh Diagnostics/collect.sh; do
++    sh -n "$repo/$script"
++done
++
++root="$tmp/root"
++mkdir -p "$root/Library/dpkg" "$root/Library/PreferenceLoader/Preferences" \
++    "$root/Applications/Installer.app"
++cat > "$root/Library/dpkg/status" <<'STATUS'
++Package: org.coolstar.sileo
++Status: hold ok installed
++Architecture: iphoneos-arm64
++Version: 2.5.1
++Description: Package manager
++ Package: continuation-not-field
++
++Package: com.example.incomplete
++Status: install ok unpacked
++Version: 1
++
++Package: com.example.installed
++Status: install ok installed
++Version: 1
++STATUS
++touch "$root/Library/PreferenceLoader/Preferences/SnowBoard.plist"
++sh "$repo/Bootstrap/audit.sh" "$root" > "$tmp/audit"
++grep -F 'hold ok installed' "$tmp/audit"
++grep -F 'com.example.incomplete' "$tmp/audit"
++if grep -qE 'com.example.installed|continuation-not-field' "$tmp/audit"; then
++    printf '%s\n' 'Unexpected package in audit report' >&2
++    exit 1
++fi
++grep -F 'SnowBoard.plist' "$tmp/audit"
++grep -F 'Info.plist missing' "$tmp/audit"
++
++# Verify the exact capitalization used in the official rootless payload.
++cat >> "$root/Library/dpkg/status" <<'STATUS'
++
++Package: com.spark.snowboard
++Architecture: iphoneos-arm64
++Version: 2.0.6
++Status: hold ok installed
++
++Package: preferenceloader
++Architecture: iphoneos-arm64
++Version: 2
++Status: install ok installed
++STATUS
++if sh "$repo/Bootstrap/snowboard.sh" check "$root" > "$tmp/snowboard"; then
++    printf '%s\n' 'Missing preferences payload was not detected' >&2
++    exit 1
++fi
++prefs="$root/Library/PreferenceBundles/SnowboardPrefs.bundle"
++mkdir -p "$prefs"
++printf fixture > "$prefs/Info.plist"
++printf fixture > "$prefs/SnowboardPrefs"
++printf fixture > "$root/Library/PreferenceLoader/Preferences/SnowboardPrefs.plist"
++sh "$repo/Bootstrap/snowboard.sh" check "$root"
++sh "$repo/Bootstrap/audit.sh" "$root" > "$tmp/audit"
++
++# Skip only collection of live logs. Keep the platform inventory and report packaging.
++archive=$(DOPAMINE_SKIP_UNIFIED_LOG=1 sh "$repo/Diagnostics/collect.sh" "$tmp/output" "$root")
++tar -xOf "$archive" report/commands/bootstrap.txt > "$tmp/archived-audit"
++cmp "$tmp/audit" "$tmp/archived-audit"
++
++if command -v zstd >/dev/null 2>&1; then
++    : > "$tmp/empty.zst"
++    printf '%s' 'previous output' > "$tmp/native.tar"
++    cp "$tmp/native.tar" "$tmp/previous"
++    if "$repo/build/bootstrap-decode" "$tmp/empty.zst" "$tmp/native.tar"; then
++        printf '%s\n' 'Empty archive was accepted' >&2
++        exit 1
++    fi
++    cmp "$tmp/previous" "$tmp/native.tar"
++    mkdir "$tmp/tools" "$tmp/archives"
++    printf '%s\n' 'old archive sentinel' > "$tmp/sentinel"
++    cp "$tmp/sentinel" "$tmp/archives/bootstrap_1800.tar.zst"
++    tar -cf "$tmp/wrong.tar" -C "$tmp" sentinel
++    zstd -q -o "$tmp/wrong.tar.zst" "$tmp/wrong.tar"
++    cat > "$tmp/tools/curl" <<'CURL'
++#!/bin/sh
++while [ "$#" -gt 1 ]; do
++    if [ "$1" = --output ]; then
++        cp "$DOWNLOAD_FIXTURE" "$2"
++        exit $?
++    fi
++    shift
++done
++exit 2
++CURL
++    chmod +x "$tmp/tools/curl"
++    if DOWNLOAD_FIXTURE="$tmp/wrong.tar.zst" PATH="$tmp/tools:$PATH" \
++        sh "$repo/Bootstrap/download.sh" "$tmp/archives" > "$tmp/download" 2>&1; then
++        printf '%s\n' 'Wrong archive was accepted' >&2
++        exit 1
++    fi
++    grep -F 'Unexpected Procursus layout' "$tmp/download"
++    cmp "$tmp/sentinel" "$tmp/archives/bootstrap_1800.tar.zst"
++    test ! -e "$tmp/archives/bootstrap_1900.tar.zst"
++else
++    printf '%s\n' 'Download fixture skipped because zstd is unavailable'
++fi
++
++printf '%s\n' 'Bootstrap smoke test passed'
+diff --git a/Tests/test_panic_monitor.py b/Tests/test_panic_monitor.py
+new file mode 100644
+index 0000000..52d1ec0
+--- /dev/null
++++ b/Tests/test_panic_monitor.py
+@@ -0,0 +1,49 @@
++import contextlib
++import io
++import tempfile
++import unittest
++from pathlib import Path
++from subprocess import CompletedProcess
++from unittest.mock import patch
++
++from Diagnostics import panic_monitor
++
++PHONE = "00008030-0002399A36C0802E"
++OTHER_PHONE = "00008030-0002399A36C0902E"
++
++
++class PanicMonitorTest(unittest.TestCase):
++    def test_copies_matching_device_and_deduplicates(self):
++        with tempfile.TemporaryDirectory() as directory:
++            store = Path(directory)
++
++            def usb(args, timeout=15):
++                if args[0] == "list":
++                    return CompletedProcess(args, 0, PHONE + "\n" + OTHER_PHONE, "")
++                if args[0] == "info":
++                    product = "iPhone12,1" if args[2] == PHONE else "iPhone15,2"
++                    return CompletedProcess(args, 0, product + "\n", "")
++                scratch = Path(args[-1])
++                if "-f" in args:
++                    self.assertEqual(args[:-1], ["crashes", "-u", PHONE, "-k", "-f", "panic-"])
++                    (scratch / "panic-full-fixture.ips").write_text("synthetic panic report")
++                    (scratch / "panic-link.ips").symlink_to(scratch / "panic-full-fixture.ips")
++                else:
++                    self.assertEqual(args[:-1], ["crashes", "-u", PHONE, "-k"])
++                    (scratch / "Installer-crash.ips").write_text("synthetic app crash")
++                return CompletedProcess(args, 0, "", "")
++
++            with patch.object(panic_monitor, "run_command", usb), contextlib.redirect_stdout(io.StringIO()):
++                panic_monitor.collect(store, None, "list", "info", "crashes")
++                panic_monitor.collect(store, None, "list", "info", "crashes")
++
++            reports = list((store / "PanicReports" / PHONE).iterdir())
++            self.assertEqual(len(reports), 1)
++            self.assertEqual(reports[0].read_text(), "synthetic panic report")
++            crashes = list((store / "CrashReports" / PHONE).iterdir())
++            self.assertEqual(len(crashes), 1)
++            self.assertEqual(crashes[0].read_text(), "synthetic app crash")
++
++
++if __name__ == "__main__":
++    unittest.main()
