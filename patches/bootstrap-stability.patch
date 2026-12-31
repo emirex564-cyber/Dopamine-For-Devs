@@ -268,7 +268,7 @@ index cf06b9e..3d4966a 100644
 \ No newline at end of file
 +@end
 diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper.m b/Application/Dopamine/Jailbreak/DOBootstrapper.m
-index 2709c96..86b0c45 100644
+index 2709c96..74f1df2 100644
 --- a/Application/Dopamine/Jailbreak/DOBootstrapper.m
 +++ b/Application/Dopamine/Jailbreak/DOBootstrapper.m
 @@ -334,7 +334,9 @@ static void restart_network_policy_daemons(void)
@@ -400,7 +400,7 @@ index 2709c96..86b0c45 100644
 +    BOOL varJbIsValidSymlink = [varJbDestination isEqualToString:JBROOT_PATH(@"/")];
 +    BOOL bootstrapLayoutValid = dpkgAttributes != nil &&
 +        [dpkgAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
-+        (dpkgAttributes[NSFilePosixPermissions].unsignedShortValue & 0111) != 0 &&
++        ([(NSNumber *)dpkgAttributes[NSFilePosixPermissions] unsignedShortValue] & 0111) != 0 &&
 +        [[NSFileManager defaultManager] isReadableFileAtPath:statusPath] &&
 +        markerAttributes != nil && [markerAttributes[NSFileType] isEqualToString:NSFileTypeRegular] &&
          ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/.jbroot")] &&
