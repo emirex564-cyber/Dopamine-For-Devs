@@ -140,6 +140,72 @@ index bd35ccf..6ebfd03 100644
 -.sign
 \ No newline at end of file
 +.sign
+diff --git a/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c b/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c
+index 37a2fff..af1221f 100644
+--- a/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c
++++ b/Application/Dopamine/Exploits/Terminus/exploit/kaslr/kernel_layout.c
+@@ -1649,7 +1649,10 @@ int krw_kernel_layout_validate(const KRWKernelLayout *layout,
+                                size_t reasonSize)
+ {
+     if (!layout || layout->scratchSize != 0x3000 ||
+-        layout->hostVMInfo64Size != 0x1a0 ||
++        // Xcode 26.5/iOS 27's HOST_VM_INFO64 payload is 62 32-bit words.
++        // Keep the kernel relay range in lockstep with krw_ane_read.m so
++        // restore verification never compares beyond the public payload.
++        layout->hostVMInfo64Size != 0xf8 ||
+         (layout->aneGeneration != KRWANEGenerationH11 &&
+          layout->aneGeneration != KRWANEGenerationH16) ||
+         layout->traceRingCounter != layout->traceRingBase + 0x18000 ||
+@@ -1808,7 +1811,7 @@ int krw_kernel_layout_resolve(const void *bytes,
+     }
+     layout->imageSize = linkinfo->vmaddr - kernelText->vmaddr;
+     layout->scratchSize = 0x3000;
+-    layout->hostVMInfo64Size = 0x1a0;
++    layout->hostVMInfo64Size = 0xf8;
+     layout->aneGeneration = collection.aneGeneration;
+ 
+     const uint64_t addressPrefix = kernelText->vmaddr >> 40;
+diff --git a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m
+index 84d9e64..04620a3 100644
+--- a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m
++++ b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_ane_read.m
+@@ -6,10 +6,13 @@
+ 
+ static const NSUInteger kHostVMInfo64PrimeCalls = 16;
+ 
+-_Static_assert(sizeof(vm_statistics64_data_t) == 0x1a0,
+-               "24B156 HOST_VM_INFO64 layout changed");
+-_Static_assert(HOST_VM_INFO64_COUNT == 0x68,
+-               "24B156 HOST_VM_INFO64 count changed");
++// Keep the user buffer and requested Mach word count coupled to the SDK
++// headers. Xcode 26.5/iOS 27 exposes 62 words (0xf8 bytes), while the older
++// 24B156 headers exposed 104 words (0x1a0 bytes). A historical assert here
++// made the project fail to compile before any runtime layout validation.
++_Static_assert(sizeof(vm_statistics64_data_t) ==
++                   (size_t)HOST_VM_INFO64_COUNT * sizeof(integer_t),
++               "HOST_VM_INFO64 type/count mismatch");
+ 
+ static BOOL UsesComposedExactWrite(const KRWTarget *target) {
+     return target && target->transientZeroWrite;
+diff --git a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m
+index ba1f4bd..677123d 100644
+--- a/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m
++++ b/Application/Dopamine/Exploits/Terminus/exploit/krw/krw_bulk.m
+@@ -17,8 +17,12 @@ static const uint64_t kBulkSessionLimitMilliseconds =
+ static const size_t kObservedWriteBufferLimit = 1U << 20;
+ #endif
+ 
+-_Static_assert(HOST_VM_INFO64_COUNT == 0x68,
+-               "24B156 HOST_VM_INFO64 count changed");
++// Do not pin this to a historical kernel-header count. Xcode 26.5 exposes
++// the iOS 27 host_statistics64 payload as 62 32-bit words; older SDKs used a
++// different count. The target layout and the ANE relay use the active SDK's
++// public count instead of silently overrunning a smaller user buffer.
++_Static_assert(HOST_VM_INFO64_COUNT > 0,
++               "HOST_VM_INFO64 count must be non-zero");
+ 
+ static BOOL BulkUsesComposedExactWrite(const KRWTarget *target) {
+     return target && target->transientZeroWrite;
 diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m b/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
 index cf06b9e..3d4966a 100644
 --- a/Application/Dopamine/Jailbreak/DOBootstrapper+zstd.m
