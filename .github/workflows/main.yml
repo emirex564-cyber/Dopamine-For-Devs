@@ -56,7 +56,7 @@ jobs:
         run: |
           set -euo pipefail
           while IFS= read -r script; do sh -n "$script"; done < <(find terminus/Bootstrap terminus/Diagnostics terminus/Tests -type f -name '*.sh' -print)
-          python3 -m py_compile terminus/Diagnostics/panic_monitor.py terminus/Tests/test_panic_monitor.py
+          python3 -m py_compile terminus/Diagnostics/panic_monitor.py terminus/Diagnostics/verify_ipa.py terminus/Tests/test_panic_monitor.py terminus/Tests/test_verify_ipa.py
           git -C terminus diff --check
 
   build:
@@ -130,9 +130,17 @@ jobs:
           set -euo pipefail
           make -C terminus NIGHTLY=1
 
+      - name: Validate IPA Mach-O layout, signatures and hashes
+        run: |
+          set -euo pipefail
+          python3 terminus/Diagnostics/verify_ipa.py terminus/Application/Dopamine.ipa --report terminus/Application/Dopamine-ipa-validation.txt
+          cat terminus/Application/Dopamine-ipa-validation.txt
+
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
           name: Dopamine-Terminus-bootstrap-stability
           if-no-files-found: error
-          path: terminus/Application/Dopamine.ipa
+          path: |
+            terminus/Application/Dopamine.ipa
+            terminus/Application/Dopamine-ipa-validation.txt

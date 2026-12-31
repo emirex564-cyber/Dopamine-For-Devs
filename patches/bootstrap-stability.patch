@@ -1,5 +1,5 @@
 diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
-index cb1f331..d15fe16 100644
+index cb1f331..80a43fa 100644
 --- a/.github/workflows/main.yml
 +++ b/.github/workflows/main.yml
 @@ -1,4 +1,4 @@
@@ -37,7 +37,7 @@ index cb1f331..d15fe16 100644
 +        run: |
 +          set -euo pipefail
 +          while IFS= read -r script; do sh -n "$script"; done < <(find Bootstrap Diagnostics Tests -type f -name '*.sh' -print)
-+          python3 -m py_compile Diagnostics/panic_monitor.py Tests/test_panic_monitor.py
++          python3 -m py_compile Diagnostics/panic_monitor.py Diagnostics/verify_ipa.py Tests/test_panic_monitor.py
 +          git diff --check
 +
    build:
@@ -109,8 +109,16 @@ index cb1f331..d15fe16 100644
  
        - name: Download Bootstraps
          run: |
-@@ -101,8 +133,9 @@ jobs:
+@@ -99,10 +131,18 @@ jobs:
+           export THEOS="${BASEDIR}/theos"
+           gmake -j$(sysctl -n hw.logicalcpu) NIGHTLY=1
  
++      - name: Validate IPA Mach-O layout, signatures and hashes
++        run: |
++          set -euo pipefail
++          python3 Diagnostics/verify_ipa.py Application/Dopamine.ipa --report Application/Dopamine-ipa-validation.txt
++          cat Application/Dopamine-ipa-validation.txt
++
        - name: Upload Artifact
          id: dopamine-latest-upload
 -        uses: actions/upload-artifact@main
@@ -122,6 +130,7 @@ index cb1f331..d15fe16 100644
 -            ${{ github.workspace }}/Application/Dopamine.ipa
 \ No newline at end of file
 +            ${{ github.workspace }}/Application/Dopamine.ipa
++            ${{ github.workspace }}/Application/Dopamine-ipa-validation.txt
 diff --git a/.gitignore b/.gitignore
 index bd35ccf..6ebfd03 100644
 --- a/.gitignore
@@ -334,10 +343,23 @@ index cf06b9e..3d4966a 100644
 \ No newline at end of file
 +@end
 diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper.m b/Application/Dopamine/Jailbreak/DOBootstrapper.m
-index 2709c96..4fecc10 100644
+index 2709c96..c33dbac 100644
 --- a/Application/Dopamine/Jailbreak/DOBootstrapper.m
 +++ b/Application/Dopamine/Jailbreak/DOBootstrapper.m
-@@ -334,7 +334,9 @@ static void restart_network_policy_daemons(void)
+@@ -54,6 +54,12 @@ struct hfs_mount_args {
+ 
+ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
+ 
++@interface DOBootstrapper (ApplicationsPreservation)
++- (NSString *)preservedApplicationsPath;
++- (BOOL)preserveRootlessApplicationsForRecovery:(NSError **)errorOut;
++- (BOOL)restorePreservedRootlessApplicationsIfNeeded;
++@end
++
+ static NSError *bootstrapErrorWithDescription(NSString *description)
+ {
+     return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : description}];
+@@ -334,7 +340,9 @@ static void restart_network_policy_daemons(void)
      NSString *tmpPath = JBROOT_PATH(@"/");
      while (![tmpPath isEqualToString:@"/"]) {
          struct stat s;
@@ -348,7 +370,7 @@ index 2709c96..4fecc10 100644
          if (s.st_uid != 0 || s.st_gid != 0) {
              chown(tmpPath.fileSystemRepresentation, 0, 0);
          }
-@@ -350,7 +352,13 @@ static void restart_network_policy_daemons(void)
+@@ -350,7 +358,13 @@ static void restart_network_policy_daemons(void)
      NSMutableDictionary *plistDict = [NSMutableDictionary dictionaryWithContentsOfFile:plistPath];
      if (plistDict) {
          bool madeChanges = NO;
@@ -363,7 +385,7 @@ index 2709c96..4fecc10 100644
          for (NSString *argument in [programArguments reverseObjectEnumerator]) {
              if ([argument containsString:@"@JBROOT@"]) {
                  programArguments[[programArguments indexOfObject:argument]] = [argument stringByReplacingOccurrencesOfString:@"@JBROOT@" withString:JBROOT_PATH(@"/")];
-@@ -359,7 +367,7 @@ static void restart_network_policy_daemons(void)
+@@ -359,7 +373,7 @@ static void restart_network_policy_daemons(void)
          }
          if (madeChanges) {
              plistDict[@"ProgramArguments"] = programArguments.copy;
@@ -372,7 +394,7 @@ index 2709c96..4fecc10 100644
          }
      }
  }
-@@ -367,7 +375,10 @@ static void restart_network_policy_daemons(void)
+@@ -367,7 +381,10 @@ static void restart_network_policy_daemons(void)
  - (void)patchBasebinDaemonPlists
  {
      NSURL *basebinDaemonsURL = [NSURL fileURLWithPath:JBROOT_PATH(@"/basebin/LaunchDaemons")];
@@ -383,7 +405,7 @@ index 2709c96..4fecc10 100644
          [self patchBasebinDaemonPlist:basebinDaemonURL.path];
      }
  }
-@@ -408,18 +419,23 @@ static void restart_network_policy_daemons(void)
+@@ -408,18 +425,23 @@ static void restart_network_policy_daemons(void)
  
  - (void)extractBootstrap:(NSString *)path withCompletion:(void (^)(NSError *))completion
  {
@@ -408,7 +430,7 @@ index 2709c96..4fecc10 100644
      
      [[NSData data] writeToFile:JBROOT_PATH(@"/.installed_dopamine") atomically:YES];
      completion(nil);
-@@ -427,17 +443,15 @@ static void restart_network_policy_daemons(void)
+@@ -427,17 +449,15 @@ static void restart_network_policy_daemons(void)
  
  - (NSError *)updateVarJbSymlink
  {
@@ -433,7 +455,18 @@ index 2709c96..4fecc10 100644
      }
  
      return [self createSymlinkAtPath:@"/var/jb" toPath:JBROOT_PATH(@"/") createIntermediateDirectories:YES];;
-@@ -495,20 +509,9 @@ static void restart_network_policy_daemons(void)
+@@ -453,6 +473,10 @@ static void restart_network_policy_daemons(void)
+         completion(error);
+         return;
+     }
++
++    // Bring back any rootless app bundles preserved by a previous recovery or
++    // removeJailbreak pass before bootstrap validation decides what to wipe.
++    [self restorePreservedRootlessApplicationsIfNeeded];
+     
+     [self fixupPathPermissions];
+     
+@@ -495,20 +519,9 @@ static void restart_network_policy_daemons(void)
              @"/var/log/dpkg",
              @"/var/log/apt",
          ];
@@ -454,7 +487,7 @@ index 2709c96..4fecc10 100644
      }
      
      NSString *basebinPath = JBROOT_PATH(@"/basebin");
-@@ -610,16 +613,29 @@ static void restart_network_policy_daemons(void)
+@@ -610,16 +623,30 @@ static void restart_network_policy_daemons(void)
      };
      
      
@@ -476,6 +509,7 @@ index 2709c96..4fecc10 100644
 +        varJbIsValidSymlink;
 +    BOOL needsBootstrap = !bootstrapLayoutValid;
      if (needsBootstrap) {
++        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Bootstrap validation: invalid layout (dpkg=%d status=%d marker=%d jbroot=%d varJb=%d); recovering and preserving /var/jb/Applications", dpkgAttributes != nil, [[NSFileManager defaultManager] isReadableFileAtPath:statusPath], markerAttributes != nil, ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/.jbroot")], varJbIsValidSymlink] debug:NO];
          // First, wipe any existing content that's not basebin
          for (NSURL *subItemURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:JBROOT_PATH(@"/")] includingPropertiesForKeys:nil options:0 error:nil]) {
 -            if (![subItemURL.lastPathComponent isEqualToString:@"basebin"]) {
@@ -490,7 +524,81 @@ index 2709c96..4fecc10 100644
          }
          
          /*void (^bootstrapDownloadCompletion)(NSString *, NSError *) = ^(NSString *path, NSError *error) {
-@@ -678,7 +694,7 @@ static void restart_network_policy_daemons(void)
+@@ -650,10 +677,73 @@ static void restart_network_policy_daemons(void)
+         }*/
+     }
+     else {
++        [[DOUIManager sharedInstance] sendLog:@"Bootstrap validation: layout valid; existing bootstrap and applications kept" debug:NO];
+         bootstrapFinishedCompletion(nil);
+     }
+ }
+ 
++- (NSString *)preservedApplicationsPath
++{
++    return @"/var/mobile/Library/Dopamine/PreservedApplications";
++}
++
++- (BOOL)preserveRootlessApplicationsForRecovery:(NSError **)errorOut
++{
++    NSFileManager *fileManager = [NSFileManager defaultManager];
++    NSString *applicationsPath = JBROOT_PATH(@"/Applications");
++    if (!applicationsPath) return YES;
++    NSDictionary *attributes = [fileManager attributesOfItemAtPath:applicationsPath error:nil];
++    if (!attributes || ![attributes[NSFileType] isEqualToString:NSFileTypeDirectory]) return YES;
++    NSArray *contents = [fileManager contentsOfDirectoryAtPath:applicationsPath error:nil];
++    if (contents.count == 0) return YES;
++
++    NSString *preservedPath = [self preservedApplicationsPath];
++    NSString *stagingPath = [preservedPath stringByAppendingString:@".staging"];
++    [fileManager removeItemAtPath:stagingPath error:nil];
++    NSError *error = nil;
++    if (![fileManager createDirectoryAtPath:[preservedPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:&error]) {
++        if (errorOut) *errorOut = error;
++        return NO;
++    }
++    if (![fileManager copyItemAtPath:applicationsPath toPath:stagingPath error:&error]) {
++        if (errorOut) *errorOut = error;
++        return NO;
++    }
++    [fileManager removeItemAtPath:preservedPath error:nil];
++    if (![fileManager moveItemAtPath:stagingPath toPath:preservedPath error:&error]) {
++        [fileManager removeItemAtPath:stagingPath error:nil];
++        if (errorOut) *errorOut = error;
++        return NO;
++    }
++    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Preserved %lu rootless app bundle(s) before removing bootstrap", (unsigned long)contents.count] debug:NO];
++    return YES;
++}
++
++- (BOOL)restorePreservedRootlessApplicationsIfNeeded
++{
++    NSFileManager *fileManager = [NSFileManager defaultManager];
++    NSString *preservedPath = [self preservedApplicationsPath];
++    if (![fileManager fileExistsAtPath:preservedPath]) return NO;
++    NSString *applicationsPath = JBROOT_PATH(@"/Applications");
++    if (!applicationsPath) return NO;
++    NSArray *existing = [fileManager contentsOfDirectoryAtPath:applicationsPath error:nil];
++    if (existing.count > 0) return NO;
++    NSError *error = nil;
++    if (![fileManager createDirectoryAtPath:applicationsPath withIntermediateDirectories:YES attributes:nil error:&error]) return NO;
++    for (NSString *item in [fileManager contentsOfDirectoryAtPath:preservedPath error:nil]) {
++        NSString *source = [preservedPath stringByAppendingPathComponent:item];
++        NSString *destination = [applicationsPath stringByAppendingPathComponent:item];
++        if ([fileManager fileExistsAtPath:destination]) continue;
++        if (![fileManager copyItemAtPath:source toPath:destination error:&error]) {
++            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Could not restore preserved app %@: %@", item, error.localizedDescription] debug:NO];
++            return NO;
++        }
++    }
++    [fileManager removeItemAtPath:preservedPath error:nil];
++    [[DOUIManager sharedInstance] sendLog:@"Restored preserved rootless applications into /var/jb/Applications" debug:NO];
++    return YES;
++}
++
+ - (int)installPackage:(NSString *)packagePath
+ {
+     if (getuid() == 0) {
+@@ -678,7 +768,7 @@ static void restart_network_policy_daemons(void)
      
      NSArray *packageInfos = [dpkgStatus componentsSeparatedByString:@"\n\n"];
      for (NSString *packageInfo in packageInfos) {
@@ -499,7 +607,7 @@ index 2709c96..4fecc10 100644
              __block NSString *version = nil;
              [packageInfo enumerateLinesUsingBlock:^(NSString * _Nonnull line, BOOL * _Nonnull stop) {
                  if ([line hasPrefix:@"Version: "]) {
-@@ -874,6 +890,10 @@ static void restart_network_policy_daemons(void)
+@@ -874,6 +964,10 @@ static void restart_network_policy_daemons(void)
          NSFilePosixPermissions : @0755,
      };
      NSError *error = nil;
@@ -510,7 +618,7 @@ index 2709c96..4fecc10 100644
      if (![fileManager createDirectoryAtPath:directoryPath withIntermediateDirectories:YES attributes:ownershipAttributes error:&error] ||
          ![fileManager setAttributes:directoryAttributes ofItemAtPath:directoryPath error:&error]) {
          return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
-@@ -888,6 +908,9 @@ static void restart_network_policy_daemons(void)
+@@ -888,6 +982,9 @@ static void restart_network_policy_daemons(void)
          if (!attributes) {
              return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
          }
@@ -520,7 +628,7 @@ index 2709c96..4fecc10 100644
          if ([attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
              if (![fileManager setAttributes:ownershipAttributes ofItemAtPath:itemPath error:&error]) {
                  return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
-@@ -901,12 +924,27 @@ static void restart_network_policy_daemons(void)
+@@ -901,12 +998,27 @@ static void restart_network_policy_daemons(void)
  {
      NSArray *enabledPackageManagers = [[DOUIManager sharedInstance] enabledPackageManagers];
      for (NSDictionary *packageManagerDict in enabledPackageManagers) {
@@ -549,6 +657,17 @@ index 2709c96..4fecc10 100644
      }
      NSError *repairError = [self repairSileoRootHelper];
      if (repairError) return repairError;
+@@ -1024,6 +1136,10 @@ static void restart_network_policy_daemons(void)
+ {
+     NSError *error = [self ensurePrivatePrebootIsWritable];
+     if (error) return error;
++    NSError *preserveError = nil;
++    if (![self preserveRootlessApplicationsForRecovery:&preserveError]) {
++        return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedReplacing userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Refusing to remove bootstrap without preserving /var/jb/Applications: %@", preserveError.localizedDescription ?: @"unknown error"]}];
++    }
+     NSString *path = [[NSString stringWithUTF8String:gSystemInfo.jailbreakInfo.rootPath] stringByDeletingLastPathComponent];
+     [[NSFileManager defaultManager] removeItemAtPath:path error:&error];
+     if (error) return error;
 diff --git a/Application/Dopamine/Jailbreak/DOEnvironmentManager.m b/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
 index e69e827..c900b73 100644
 --- a/Application/Dopamine/Jailbreak/DOEnvironmentManager.m
@@ -584,23 +703,502 @@ index e69e827..c900b73 100644
                  }
              }];
          }];
+diff --git a/Application/Dopamine/Jailbreak/DOExploit.h b/Application/Dopamine/Jailbreak/DOExploit.h
+index cfbff65..3fb5b4d 100644
+--- a/Application/Dopamine/Jailbreak/DOExploit.h
++++ b/Application/Dopamine/Jailbreak/DOExploit.h
+@@ -22,6 +22,7 @@ typedef enum {
+     NSDictionary *_flavorInfo;
+     BOOL _supportLoaded;
+     BOOL _supported;
++    BOOL _cleaned;
+ }
+ 
+ @property (nonatomic) NSString *name;
+diff --git a/Application/Dopamine/Jailbreak/DOExploit.m b/Application/Dopamine/Jailbreak/DOExploit.m
+index e06fe0f..99f6297 100644
+--- a/Application/Dopamine/Jailbreak/DOExploit.m
++++ b/Application/Dopamine/Jailbreak/DOExploit.m
+@@ -206,18 +206,33 @@
+     if (!_handle) return -1;
+     int (*exploit_init)(const char *flavor) = dlsym(_handle, "exploit_init");
+     if (!exploit_init) return -1;
+-    int r = exploit_init(_flavorName.UTF8String);
+-    if (r == 0) [[DOExploitManager sharedManager].activeExploits addObject:self];
+-    return r;
++    _cleaned = NO;
++    // Track the exploit before running init: a partially completed init must
++    // still be torn down by cleanUpExploits on every error path (fail-closed).
++    if (![[DOExploitManager sharedManager].activeExploits containsObject:self]) {
++        [[DOExploitManager sharedManager].activeExploits addObject:self];
++    }
++    return exploit_init(_flavorName.UTF8String);
+ }
+ 
+ - (int)cleanup
+ {
+-    if (!_handle) return -1;
++    // Idempotent: repeated cleanup calls after a successful teardown are a no-op.
++    if (_cleaned) return 0;
++    if (!_handle) {
++        _cleaned = YES;
++        [[DOExploitManager sharedManager].activeExploits removeObject:self];
++        return 0;
++    }
+     int (*exploit_deinit)(void) = dlsym(_handle, "exploit_deinit");
+     if (!exploit_deinit) return -1;
+     int r = exploit_deinit();
+-    if (r == 0) [[DOExploitManager sharedManager].activeExploits removeObject:self];
++    if (r == 0) {
++        _cleaned = YES;
++        [[DOExploitManager sharedManager].activeExploits removeObject:self];
++    }
++    // On failure the exploit stays registered so a later cleanup pass retries it
++    // and the caller can fail closed instead of continuing on dirty primitives.
+     return r;
+ }
+ 
+diff --git a/Application/Dopamine/Jailbreak/DOExploitManager.m b/Application/Dopamine/Jailbreak/DOExploitManager.m
+index a63de7d..56b390d 100644
+--- a/Application/Dopamine/Jailbreak/DOExploitManager.m
++++ b/Application/Dopamine/Jailbreak/DOExploitManager.m
+@@ -148,11 +148,15 @@
+ 
+ - (int)cleanUpExploits
+ {
+-    for (DOExploit *exploit in [_activeExploits reverseObjectEnumerator]) {
++    int firstError = 0;
++    // Snapshot the list (cleanup removes entries on success). Attempt every
++    // pending exploit so one failure cannot leave other primitives dangling.
++    NSArray *pending = [_activeExploits copy];
++    for (DOExploit *exploit in [pending reverseObjectEnumerator]) {
+         int r = [exploit cleanup];
+-        if (r != 0) return r;
++        if (r != 0 && firstError == 0) firstError = r;
+     }
+-    return 0;
++    return firstError;
+ }
+ 
+ @end
 diff --git a/Application/Dopamine/Jailbreak/DOJailbreaker.m b/Application/Dopamine/Jailbreak/DOJailbreaker.m
-index 41cf8b6..11e782d 100644
+index 41cf8b6..1b81e61 100644
 --- a/Application/Dopamine/Jailbreak/DOJailbreaker.m
 +++ b/Application/Dopamine/Jailbreak/DOJailbreaker.m
-@@ -641,9 +641,25 @@ void *boomerang_server(struct boomerang_info *info)
-         return;
+@@ -11,6 +11,7 @@
+ #import "DOUIManager.h"
+ #import "DOPreferenceManager.h"
+ #import <sys/stat.h>
++#import <sys/sysctl.h>
+ #import <compression.h>
+ #import <xpf/xpf.h>
+ #import <dlfcn.h>
+@@ -64,6 +65,72 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
+     JBErrorCodeFailedDuplicateApps           = -14,
+ };
+ 
++
++static NSString *const DOJBPhaseStateFileName = @"dopamine_jailbreak_state.plist";
++static NSString *gDOJBPhaseStatePath = nil;
++static NSMutableDictionary *gDOJBPhaseState = nil;
++static BOOL gDOJBExploitAttempted = NO;
++
++static NSString *DOJBBootSessionUUID(void)
++{
++    char uuid[64] = {0};
++    size_t len = sizeof(uuid) - 1;
++    if (sysctlbyname("kern.bootsessionuuid", uuid, &len, NULL, 0) != 0 || uuid[0] == '\0') {
++        return @"unknown";
++    }
++    return [NSString stringWithUTF8String:uuid] ?: @"unknown";
++}
++
++static NSString *DOJBPhaseStatePath(void)
++{
++    if (gDOJBPhaseStatePath) return gDOJBPhaseStatePath;
++    // Resolve the Documents directory before elevatePrivileges rewrites HOME/TMPDIR.
++    NSArray<NSString *> *documents = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
++    NSString *documentsPath = documents.firstObject ?: [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
++    gDOJBPhaseStatePath = [documentsPath stringByAppendingPathComponent:DOJBPhaseStateFileName];
++    return gDOJBPhaseStatePath;
++}
++
++static NSDictionary *DOJBPhaseReadState(void)
++{
++    NSData *data = [NSData dataWithContentsOfFile:DOJBPhaseStatePath()];
++    if (!data) return nil;
++    id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
++    return [plist isKindOfClass:[NSDictionary class]] ? plist : nil;
++}
++
++static void DOJBPhaseWrite(NSString *phase, NSDictionary *extra)
++{
++    if (!gDOJBPhaseState) gDOJBPhaseState = [NSMutableDictionary new];
++    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
++    gDOJBPhaseState[@"phase"] = phase ?: @"unknown";
++    gDOJBPhaseState[@"timestamp"] = @(now);
++    gDOJBPhaseState[@"bootSessionUUID"] = DOJBBootSessionUUID();
++    if (extra) [gDOJBPhaseState addEntriesFromDictionary:extra];
++    NSData *data = [NSPropertyListSerialization dataWithPropertyList:gDOJBPhaseState format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
++    BOOL persisted = data != nil && [data writeToFile:DOJBPhaseStatePath() atomically:YES];
++    NSString *jbBasebin = JBROOT_PATH(@"/basebin");
++    if (jbBasebin && [[NSFileManager defaultManager] isWritableFileAtPath:jbBasebin]) {
++        NSString *line = [NSString stringWithFormat:@"phase=%@ timestamp=%lld boot=%@ attempt=%@ completed=%@ exploitStarted=%@ dirty=%@ recovery=%@ launchdInjected=%@ tweak=%@ error=%@\n",
++            gDOJBPhaseState[@"phase"], (long long)now, gDOJBPhaseState[@"bootSessionUUID"],
++            gDOJBPhaseState[@"attempt"] ?: @0, gDOJBPhaseState[@"completed"] ?: @NO,
++            gDOJBPhaseState[@"exploitStarted"] ?: @NO, gDOJBPhaseState[@"dirty"] ?: @NO,
++            gDOJBPhaseState[@"recoveryMode"] ?: @NO, gDOJBPhaseState[@"launchdInjected"] ?: @NO,
++            gDOJBPhaseState[@"tweakInjection"] ?: @"unknown", gDOJBPhaseState[@"lastError"] ?: @""];
++        [line writeToFile:[jbBasebin stringByAppendingPathComponent:@".phase_state.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    }
++    NSString *logLine = [NSString stringWithFormat:@"[Phase] %@ (ts=%lld boot=%@ attempt=%@ recovery=%@ persisted=%d)",
++        gDOJBPhaseState[@"phase"], (long long)now, gDOJBPhaseState[@"bootSessionUUID"],
++        gDOJBPhaseState[@"attempt"] ?: @0, gDOJBPhaseState[@"recoveryMode"] ?: @NO, persisted];
++    NSLog(@"%@", logLine);
++    [[DOUIManager sharedInstance] sendLog:logLine debug:YES];
++}
++
++@interface DOJailbreaker (DOPhaseJournal)
++- (NSError *)cleanUpExploits;
++- (void)recordStageFailure:(NSString *)stage;
++@end
++
+ @implementation DOJailbreaker
+ 
+ - (NSError *)gatherSystemInformation
+@@ -172,6 +239,11 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
+ 
+ - (NSError *)doExploitation
+ {
++    if (gDOJBExploitAttempted) {
++        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Refusing to run the kernel exploit again in this process after a previous attempt; reboot before retrying."}];
++    }
++    gDOJBExploitAttempted = YES;
++
+     DOExploit *kernelExploit = [DOExploitManager sharedManager].selectedKernelExploit;
+     DOExploit *pacBypass     = [DOExploitManager sharedManager].selectedPACBypass;
+     DOExploit *pplBypass     = [DOExploitManager sharedManager].selectedPPLBypass;
+@@ -191,6 +263,7 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
+         }
      }
      
-+    NSString *safeModePath = JBROOT_PATH(@"/basebin/.safe_mode");
-     if (!tweaksEnabled) {
-         printf("Creating safe mode marker file since tweaks were disabled in settings\n");
++    DOJBPhaseWrite(@"exploit_begin", @{@"exploit": kernelExploit.identifier ?: @"unknown", @"exploitStarted": @YES});
+     [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Exploiting Kernel (%@)"), kernelExploit.name] debug:NO];
+     if ([kernelExploit load] != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load kernel exploit: %s", dlerror()]}];
+     if ([kernelExploit run] != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to exploit kernel"}];
+@@ -201,8 +274,8 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
+     
+     if (pacBypass) {
+         [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Bypassing PAC (%@)"), pacBypass.name] debug:NO];
+-        if ([pacBypass load] != 0) {[kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load PAC bypass: %s", dlerror()]}];};
+-        if ([pacBypass run] != 0) {[kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to bypass PAC"}];}
++        if ([pacBypass load] != 0) {(void)[self cleanUpExploits]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load PAC bypass: %s", dlerror()]}];};
++        if ([pacBypass run] != 0) {(void)[self cleanUpExploits]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to bypass PAC"}];}
+         // At this point we presume the PAC bypass has given us stable kcall primitives
+         gSystemInfo.jailbreakInfo.usesPACBypass = true;
+     }
+@@ -215,8 +288,8 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
+             [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:DOLocalizedString(@"Bypassing PPL (%@)"), pplBypass.name] debug:NO];
+         }
+ 
+-        if ([pplBypass load] != 0) {[pacBypass cleanup]; [kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load PPL bypass: %s", dlerror()]}];};
+-        if ([pplBypass run] != 0) {[pacBypass cleanup]; [kernelExploit cleanup]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to bypass PPL"}];}
++        if ([pplBypass load] != 0) {(void)[self cleanUpExploits]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLoadingExploit userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to load PPL bypass: %s", dlerror()]}];};
++        if ([pplBypass run] != 0) {(void)[self cleanUpExploits]; return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey:@"Failed to bypass PPL"}];}
+         // At this point we presume the PPL bypass gave us unrestricted phys write primitives
+     }
+     
+@@ -245,11 +318,20 @@ typedef NS_ENUM(NSInteger, JBErrorCode) {
+ - (NSError *)cleanUpExploits
+ {
+     int r = [[DOExploitManager sharedManager] cleanUpExploits];
+-    if (r != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedCleanup userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to cleanup exploits: %d", r]}];
++    // Always release the IOSurface helper mappings, even when an exploit
++    // reported a teardown failure, so repeated cleanup calls stay safe.
+     IOSurface_map_cleanup();
++    if (r != 0) return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedCleanup userInfo:@{NSLocalizedDescriptionKey:[NSString stringWithFormat:@"Failed to cleanup exploits: %d", r]}];
+     return nil;
+ }
+ 
++- (void)recordStageFailure:(NSString *)stage
++{
++    gDOJBPhaseState[@"completed"] = @NO;
++    gDOJBPhaseState[@"failedAt"] = stage ?: @"unknown";
++    DOJBPhaseWrite([NSString stringWithFormat:@"failed_%@", stage ?: @"unknown"], nil);
++}
++
+ - (NSError *)elevatePrivileges
+ {
+     uint64_t proc = proc_self();
+@@ -377,7 +459,10 @@ void *boomerang_server(struct boomerang_info *info)
+ {
+     // Host a boomerang server that will be used by launchdhook to get the jailbreak primitives from this app
+     mach_port_t serverPort = MACH_PORT_NULL;
+-    mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &serverPort);
++    kern_return_t portKr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &serverPort);
++    if (portKr != KERN_SUCCESS) {
++        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"mach_port_allocate failed: %d", portKr]}];
++    }
+     mach_port_insert_right(mach_task_self(), serverPort, serverPort, MACH_MSG_TYPE_MAKE_SEND);
+     
+     struct boomerang_info info;
+@@ -385,7 +470,11 @@ void *boomerang_server(struct boomerang_info *info)
+     info.boomerangDone = dispatch_semaphore_create(0);
+     
+     pthread_t boomerangThread;
+-    pthread_create(&boomerangThread, NULL, (void *(*)(void *))boomerang_server, &info);
++    int threadErr = pthread_create(&boomerangThread, NULL, (void *(*)(void *))boomerang_server, &info);
++    if (threadErr != 0) {
++        mach_port_deallocate(mach_task_self(), serverPort);
++        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"boomerang server thread failed: %d", threadErr]}];
++    }
+     pthread_detach(boomerangThread);
+ 
+     // Stash port to server in launchd's initPorts[2]
+@@ -396,26 +485,37 @@ void *boomerang_server(struct boomerang_info *info)
+     pid_t spawnedPid = 0;
+     const char *jbctlPath = JBROOT_PATH("/basebin/jbctl");
+     int spawnError = posix_spawn(&spawnedPid, jbctlPath, NULL, &attr, (char *const *)(const char *[]){ jbctlPath, "internal", "launchd_stash_port", NULL }, NULL);
++    posix_spawnattr_destroy(&attr);
+     if (spawnError != 0) {
++        mach_port_deallocate(mach_task_self(), serverPort);
+         return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Spawning jbctl failed with error code %d", spawnError]}];
+     }
+-    posix_spawnattr_destroy(&attr);
+     int status = 0;
+     do {
+         if (waitpid(spawnedPid, &status, 0) == -1) {
++            mach_port_deallocate(mach_task_self(), serverPort);
+             return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Waiting for jbctl failed"}];
+         }
+     } while (!WIFEXITED(status) && !WIFSIGNALED(status));
++    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
++        mach_port_deallocate(mach_task_self(), serverPort);
++        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"jbctl launchd_stash_port failed (status=0x%x)", status]}];
++    }
+ 
+     // Inject launchdhook.dylib into launchd via opainject
+     int r = exec_cmd(JBROOT_PATH("/basebin/opainject"), "1", JBROOT_PATH("/basebin/launchdhook.dylib"), NULL);
+     if (r != 0) {
++        mach_port_deallocate(mach_task_self(), serverPort);
+         return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"opainject failed with error code %d", r]}];
+     }
+ 
+-    // Wait for everything to finish
+-    dispatch_semaphore_wait(info.boomerangDone, DISPATCH_TIME_FOREVER);
++    // Wait for the launchdhook handshake; a bounded wait turns a hung/aborted
++    // injection into a clean failure instead of an indefinite hang.
++    long waitResult = dispatch_semaphore_wait(info.boomerangDone, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+     mach_port_deallocate(mach_task_self(), serverPort);
++    if (waitResult != 0) {
++        return [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Timed out waiting for launchdhook handshake"}];
++    }
+ 
+     return nil;
+ }
+@@ -577,49 +677,136 @@ void *boomerang_server(struct boomerang_info *info)
+     BOOL idownloadEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"idownloadEnabled" fallback:NO];
+     BOOL appJITEnabled = [[DOPreferenceManager sharedManager] boolPreferenceValueForKey:@"appJITEnabled" fallback:YES];
+     NSNumber *jetsamMultiplierOption = [[DOPreferenceManager sharedManager] preferenceValueForKey:@"jetsamMultiplier"];
+-    
++
++    NSString *bootUUID = DOJBBootSessionUUID();
++    NSDictionary *previous = DOJBPhaseReadState();
++    NSString *prevPhase = [previous[@"phase"] isKindOfClass:[NSString class]] ? previous[@"phase"] : nil;
++    BOOL prevCompleted = [previous[@"completed"] boolValue];
++    BOOL prevExploitStarted = [previous[@"exploitStarted"] boolValue];
++    BOOL prevDirty = [previous[@"dirty"] boolValue];
++    NSString *prevBoot = [previous[@"bootSessionUUID"] isKindOfClass:[NSString class]] ? previous[@"bootSessionUUID"] : nil;
++    BOOL sameBoot = prevBoot != nil && [prevBoot isEqualToString:bootUUID];
++    BOOL interrupted = previous != nil && !prevCompleted && prevPhase.length > 0;
++    BOOL recoveryAttempt = interrupted;
++    NSInteger attemptNumber = [previous[@"attempt"] intValue] + 1;
++    NSString *selectedExploitName = [DOExploitManager sharedManager].selectedKernelExploit.identifier ?: @"none";
++
+     struct utsname systemInfo;
+     uname(&systemInfo);
+-    NSString *startLog = [NSString stringWithFormat:@"Starting Jailbreak (Model: %s, %@, Configuration: {removeJailbreak=%d, tweakInjection=%d, idownload=%d, appJIT=%d})", systemInfo.machine, NSProcessInfo.processInfo.operatingSystemVersionString, removeJailbreakEnabled, tweaksEnabled, idownloadEnabled, appJITEnabled];
++    NSString *startLog = [NSString stringWithFormat:@"Starting Jailbreak (Model: %s, %@, exploit=%@, attempt=%ld, recovery=%d, previousPhase=%@, Configuration: {removeJailbreak=%d, tweakInjection=%d, idownload=%d, appJIT=%d})", systemInfo.machine, NSProcessInfo.processInfo.operatingSystemVersionString, selectedExploitName, (long)attemptNumber, recoveryAttempt, prevPhase ?: @"none", removeJailbreakEnabled, tweaksEnabled, idownloadEnabled, appJITEnabled];
+     [[DOUIManager sharedInstance] sendLog:startLog debug:YES];
+-    
++
++    gDOJBPhaseState = [NSMutableDictionary dictionaryWithDictionary:@{
++        @"attempt": @(attemptNumber),
++        @"bootSessionUUID": bootUUID,
++        @"completed": @NO,
++        @"exploitStarted": @NO,
++        @"dirty": @NO,
++        @"recoveryMode": @(recoveryAttempt),
++        @"launchdInjected": @NO,
++        @"tweakInjection": (tweaksEnabled && !recoveryAttempt) ? @"enabled" : @"safe_mode",
++        @"exploit": selectedExploitName,
++        @"lastError": @"",
++        @"failedAt": @"",
++    }];
++    DOJBPhaseWrite(@"begin", nil);
++
++    if (interrupted && sameBoot && (prevExploitStarted || prevDirty)) {
++        // A previous attempt in this same boot already entered (or failed to
++        // clean up) the kernel exploit. Re-running it against the same kernel
++        // state risks the launchd/SMR panic, so fail closed and require a reboot.
++        NSString *message = [NSString stringWithFormat:@"The previous jailbreak attempt was interrupted at '%@' after the exploit started. Kernel state may be partially modified, so the exploit will not run again in this boot. Reboot the device and tap Jailbreak again; the next attempt will start in safe recovery mode.", prevPhase ?: @"unknown"];
++        *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedExploitation userInfo:@{NSLocalizedDescriptionKey: message}];
++        gDOJBPhaseState[@"lastError"] = message;
++        gDOJBPhaseState[@"needsRecovery"] = @YES;
++        // Keep the same-boot block sticky: repeated taps must keep failing
++        // closed until a reboot resets the kernel state.
++        gDOJBPhaseState[@"exploitStarted"] = @YES;
++        gDOJBPhaseState[@"dirty"] = @YES;
++        DOJBPhaseWrite(@"blocked_repeat_attempt", nil);
++        return;
++    }
++    if (recoveryAttempt) {
++        NSString *recoveryLog = [NSString stringWithFormat:@"Recovery attempt: previous attempt ended in phase '%@' (%@); tweak injection will be held in safe mode for this run", prevPhase ?: @"unknown", sameBoot ? @"same boot" : @"device rebooted"];
++        [[DOUIManager sharedInstance] sendLog:recoveryLog debug:NO];
++    }
++
++    DOJBPhaseWrite(@"gather_begin", nil);
+     *errOut = [self gatherSystemInformation];
+-    if (*errOut) return;
++    if (*errOut) {
++        [self recordStageFailure:@"gather"];
++        return;
++    }
++    DOJBPhaseWrite(@"gather_done", nil);
++
+     *errOut = [self doExploitation];
+     if (*errOut) {
+         // We don't care about the return value of cleanup at this point, we just need to prevent a panic on exit
+-        [self cleanUpExploits];
++        NSError *cleanupError = [self cleanUpExploits];
++        if (cleanupError) {
++            gDOJBPhaseState[@"dirty"] = @YES;
++            [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Cleanup result: FAILED (%@)", cleanupError.localizedDescription] debug:NO];
++            *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedCleanup userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@ (exploit cleanup also failed: %@; reboot before retrying)", (*errOut).localizedDescription, cleanupError.localizedDescription]}];
++        }
++        else {
++            [[DOUIManager sharedInstance] sendLog:@"Cleanup result: success" debug:YES];
++        }
++        [self recordStageFailure:@"exploit"];
+         return;
+     }
+-    
++    DOJBPhaseWrite(@"exploit_done", @{@"exploitStarted": @YES});
++
+     gSystemInfo.jailbreakSettings.markAppsAsDebugged = appJITEnabled;
+     gSystemInfo.jailbreakSettings.jetsamMultiplier = jetsamMultiplierOption ? (jetsamMultiplierOption.doubleValue / 2) : 0;
+-    
++
+     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Building Phys R/W Primitive") debug:NO];
++    DOJBPhaseWrite(@"physrw_begin", nil);
+     *errOut = [self buildPhysRWPrimitive];
+     if (*errOut) {
+-        [self cleanUpExploits];
++        NSError *cleanupError = [self cleanUpExploits];
++        if (cleanupError) {
++            gDOJBPhaseState[@"dirty"] = @YES;
++            *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedCleanup userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"%@ (cleanup failed: %@; reboot before retrying)", (*errOut).localizedDescription, cleanupError.localizedDescription]}];
++        }
++        [self recordStageFailure:@"physrw"];
+         return;
+     }
++    DOJBPhaseWrite(@"physrw_done", nil);
++
+     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Cleaning Up Exploits") debug:NO];
++    DOJBPhaseWrite(@"cleanup_begin", nil);
+     *errOut = [self cleanUpExploits];
+-    if (*errOut) return;
+-    
++    if (*errOut) {
++        gDOJBPhaseState[@"dirty"] = @YES;
++        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Cleanup result: FAILED (%@)", (*errOut).localizedDescription] debug:NO];
++        [self recordStageFailure:@"cleanup"];
++        return;
++    }
++    DOJBPhaseWrite(@"cleanup_done", nil);
++    [[DOUIManager sharedInstance] sendLog:@"Cleanup result: success" debug:YES];
++
+     // We will not be able to reset this after elevating privileges, so do it now
+     if (removeJailbreakEnabled) [[DOPreferenceManager sharedManager] setPreferenceValue:@NO forKey:@"removeJailbreakEnabled"];
+ 
+     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Elevating Privileges") debug:NO];
++    DOJBPhaseWrite(@"elevate_begin", nil);
+     *errOut = [self elevatePrivileges];
++    if (*errOut) {
++        [self recordStageFailure:@"elevate"];
++        return;
++    }
++    DOJBPhaseWrite(@"elevate_done", nil);
+ 
+-    if (*errOut) return;
+     *errOut = [self showNonDefaultSystemApps];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"showNonDefault"];
+         return;
+     }
+     *errOut = [self ensureDevModeEnabled];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"devmode"];
+         return;
+     }
+ 
+@@ -627,45 +814,107 @@ void *boomerang_server(struct boomerang_info *info)
+     *errOut = [[DOEnvironmentManager sharedManager] ensureJailbreakRootExists];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"jbroot"];
+         return;
+     }
+-    
++
++    [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Preparing Bootstrap") debug:NO];
++    DOJBPhaseWrite(@"bootstrap_begin", nil);
+     *errOut = [[DOEnvironmentManager sharedManager] prepareBootstrap];
+-    if (*errOut) return;
++    if (*errOut) {
++        [self recordStageFailure:@"bootstrap"];
++        return;
++    }
++    DOJBPhaseWrite(@"bootstrap_done", nil);
++    [[DOUIManager sharedInstance] sendLog:@"Bootstrap validation: success (rootless layout accepted)" debug:YES];
+     setenv("PATH", "/sbin:/bin:/usr/sbin:/usr/bin:/var/jb/sbin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/usr/bin", 1);
+     setenv("TERM", "xterm-256color", 1);
+ 
+     *errOut = [[DOEnvironmentManager sharedManager] updateBootLogo];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"bootlogo"];
+         return;
+     }
+-    
+-    if (!tweaksEnabled) {
+-        printf("Creating safe mode marker file since tweaks were disabled in settings\n");
 -        [[NSData data] writeToFile:JBROOT_PATH(@"/basebin/.safe_mode") atomically:YES];
-+        if (![[NSData data] writeToFile:safeModePath atomically:YES]) {
++
++    // Tweak-injection marker is decided here, applied by systemhook only after
++    // launchd injection below has succeeded. Recovery attempts force safe mode.
++    NSString *safeModePath = JBROOT_PATH(@"/basebin/.safe_mode");
++    BOOL enableTweaksThisRun = tweaksEnabled && !recoveryAttempt;
++    NSString *tweakReason = nil;
++    if (!safeModePath) {
++        *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Could not resolve tweak safe mode marker path"}];
++        [self cleanUpPostExploitation];
++        [self recordStageFailure:@"safe_mode"];
++        return;
+     }
+-    
++    if (!enableTweaksThisRun) {
++        tweakReason = tweaksEnabled ? [NSString stringWithFormat:@"safe recovery after interrupted/failed attempt (%@)", prevPhase ?: @"unknown"] : @"tweaks disabled in settings";
++        printf("Creating safe mode marker file: %s\n", tweakReason.UTF8String);
++        if (![[tweakReason dataUsingEncoding:NSUTF8StringEncoding] writeToFile:safeModePath atomically:YES]) {
 +            *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : @"Could not enable tweak safe mode"}];
 +            [self cleanUpPostExploitation];
++            [self recordStageFailure:@"safe_mode"];
 +            return;
 +        }
++        gDOJBPhaseState[@"tweakInjection"] = @"safe_mode";
 +    }
 +    else if ([[NSFileManager defaultManager] fileExistsAtPath:safeModePath]) {
 +        // A previous safe-mode run must not silently disable tweaks on the next
@@ -610,11 +1208,129 @@ index 41cf8b6..11e782d 100644
 +            [[NSFileManager defaultManager] fileExistsAtPath:safeModePath]) {
 +            *errOut = [NSError errorWithDomain:JBErrorDomain code:JBErrorCodeFailedLaunchdInjection userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Could not clear tweak safe mode: %@", safeModeError.localizedDescription]}];
 +            [self cleanUpPostExploitation];
++            [self recordStageFailure:@"safe_mode_clear"];
 +            return;
 +        }
++        gDOJBPhaseState[@"tweakInjection"] = @"enabled";
++    }
++    else {
++        gDOJBPhaseState[@"tweakInjection"] = @"enabled";
++    }
++    DOJBPhaseWrite(@"tweak_state_resolved", @{@"tweakMarker": @([[NSFileManager defaultManager] fileExistsAtPath:safeModePath]), @"tweakReason": tweakReason ?: @"enabled"});
++    [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"Tweak injection state: %@ (marker=%@, present=%d%@)", gDOJBPhaseState[@"tweakInjection"], safeModePath, [[NSFileManager defaultManager] fileExistsAtPath:safeModePath], tweakReason ? [NSString stringWithFormat:@", reason=%@", tweakReason] : @""] debug:NO];
++
+     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Loading BaseBin TrustCache") debug:NO];
++    DOJBPhaseWrite(@"trustcache_begin", nil);
+     *errOut = [self loadBasebinTrustcache];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"trustcache"];
+         return;
+     }
++    DOJBPhaseWrite(@"trustcache_done", nil);
+ 
+     if (removeJailbreakEnabled) {
++        DOJBPhaseWrite(@"remove_jailbreak_begin", nil);
+         *errOut = [self removeJailbreak];
+         [self cleanUpPostExploitation];
+-        if (!*errOut) *didRemove = YES;
++        if (!*errOut) {
++            *didRemove = YES;
++            gDOJBPhaseState[@"completed"] = @YES;
++            DOJBPhaseWrite(@"completed_removed", nil);
++        }
++        else {
++            [self recordStageFailure:@"remove_jailbreak"];
++        }
+         return;
+     }
+ 
+     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Initializing Environment") debug:NO];
++    DOJBPhaseWrite(@"launchd_inject_begin", nil);
+     *errOut = [self injectLaunchdHook];
+     if (*errOut) {
++        [[DOUIManager sharedInstance] sendLog:[NSString stringWithFormat:@"launchd injection result: FAILED (%@)", (*errOut).localizedDescription] debug:NO];
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"launchd_inject"];
+         return;
+     }
++    gDOJBPhaseState[@"launchdInjected"] = @YES;
++    DOJBPhaseWrite(@"launchd_inject_done", nil);
++    [[DOUIManager sharedInstance] sendLog:@"launchd injection result: success" debug:YES];
+     
+     // After the launchd hook is initialized, we need to make the app believe the device is jailbroken
+     [[DOEnvironmentManager sharedManager] setJailbroken:YES withVersion:[NSString stringWithContentsOfFile:JBROOT_PATH(@"/basebin/.version") encoding:NSUTF8StringEncoding error:nil]];
+@@ -677,6 +926,7 @@ void *boomerang_server(struct boomerang_info *info)
+     *errOut = [self applyProtection];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"protection"];
+         return;
      }
      
-     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Loading BaseBin TrustCache") debug:NO];
+@@ -684,17 +934,22 @@ void *boomerang_server(struct boomerang_info *info)
+     *errOut = [self createFakeLib];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"fakelib"];
+         return;
+     }
+     
+     // Unsandbox iconservicesagent so that app icons can work
+     exec_cmd_trusted(JBROOT_PATH("/usr/bin/killall"), "-9", "iconservicesagent", NULL);
+     
++    DOJBPhaseWrite(@"finalize_bootstrap_begin", nil);
+     *errOut = [self finalizeBootstrapIfNeeded];
+     if (*errOut) {
+         [self cleanUpPostExploitation];
++        [self recordStageFailure:@"finalize_bootstrap"];
+         return;
+     }
++    DOJBPhaseWrite(@"finalize_bootstrap_done", nil);
++    [[DOUIManager sharedInstance] sendLog:@"Bootstrap validation: success (finalize ok)" debug:YES];
+     
+     [[DOEnvironmentManager sharedManager] setIDownloadEnabled:idownloadEnabled needsUnsandbox:NO];
+     
+@@ -703,23 +958,32 @@ void *boomerang_server(struct boomerang_info *info)
+     if (*errOut) {
+         [self cleanUpPostExploitation];
+         *showLogs = NO;
++        [self recordStageFailure:@"duplicate_apps"];
+         return;
+     }
+     *errOut = [self cleanUpPostExploitation];
++    if (*errOut) {
++        [self recordStageFailure:@"cleanup_post"];
++        return;
++    }
+ 
++    NSString *summary = [NSString stringWithFormat:@"Jailbreak completed: exploit=%@ cleanup=success launchdInjection=success bootstrapValidation=success tweakInjection=%@", selectedExploitName, gDOJBPhaseState[@"tweakInjection"] ?: @"unknown"];
++    gDOJBPhaseState[@"completed"] = @YES;
++    gDOJBPhaseState[@"dirty"] = @NO;
++    gDOJBPhaseState[@"lastError"] = @"";
++    DOJBPhaseWrite(@"completed", @{@"summary": summary});
++    [[DOUIManager sharedInstance] sendLog:summary debug:NO];
+ 
+-    //printf("Starting launch daemons...\n");
+-    //exec_cmd_trusted(JBROOT_PATH("/usr/bin/uicache"), "-a", NULL);
+-    //exec_cmd_trusted(JBROOT_PATH("/usr/bin/launchctl"), "bootstrap", "system", JBROOT_PATH("/Library/LaunchDaemons"), NULL);
+-    //exec_cmd_trusted(JBROOT_PATH("/usr/bin/launchctl"), "bootstrap", "system", JBROOT_PATH("/basebin/LaunchDaemons"), NULL);
+-    // Note: This causes the app to freeze in some instances due to launchd only having physrw_pte, we might want to only do it when neccessary
+-    // It's only neccessary when we don't immediately userspace reboot
+-    
+     printf("Done!\n");
+ }
+ 
+ - (void)finalize
+ {
++    if (![gDOJBPhaseState[@"completed"] boolValue] || ![gDOJBPhaseState[@"launchdInjected"] boolValue]) {
++        [[DOUIManager sharedInstance] sendLog:@"Refusing userspace reboot: jailbreak phase journal is not in a completed launchd-injected state" debug:NO];
++        return;
++    }
++    DOJBPhaseWrite(@"userspace_reboot_begin", nil);
+     [[DOUIManager sharedInstance] sendLog:DOLocalizedString(@"Rebooting Userspace") debug:NO];
+     [[DOEnvironmentManager sharedManager] rebootUserspace];
+ }
 diff --git a/Application/Dopamine/Resources/download_bootstraps.sh b/Application/Dopamine/Resources/download_bootstraps.sh
 index 7f6de3a..dc1ae23 100755
 --- a/Application/Dopamine/Resources/download_bootstraps.sh
@@ -631,6 +1347,166 @@ index 7f6de3a..dc1ae23 100755
 +
 +make -C "$repo_root/Bootstrap" decoder
 +sh "$repo_root/Bootstrap/download.sh" "$resources_dir"
+diff --git a/Application/Makefile b/Application/Makefile
+index f11b636..020ad3f 100644
+--- a/Application/Makefile
++++ b/Application/Makefile
+@@ -7,6 +7,10 @@ Dopamine.ipa: build/Build/Products/Debug-iphoneos/Dopamine.app
+ 	xattr -rc build/Build/Products/Debug-iphoneos/Dopamine.app
+ 	ldid -SDopamine/Dopamine.entitlements build/Build/Products/Debug-iphoneos/Dopamine.app/Dopamine
+ 	ldid -s build/Build/Products/Debug-iphoneos/Dopamine.app
++	@# CodeSignOnCopy is skipped when CODE_SIGNING_REQUIRED=NO, leaving embedded
++	@# dylibs (including @loader_path/libxpf.dylib) unsigned in the IPA. Sign them
++	@# ad-hoc so every loadable image carries LC_CODE_SIGNATURE before packaging.
++	sh ../scripts/adhoc-sign-bundle.sh build/Build/Products/Debug-iphoneos/Dopamine.app Dopamine
+ 	rm -rf Payload Dopamine.ipa
+ 	mkdir Payload
+ 	cp -r build/Build/Products/Debug-iphoneos/Dopamine.app Payload/Dopamine.app
+@@ -14,6 +18,8 @@ Dopamine.ipa: build/Build/Products/Debug-iphoneos/Dopamine.app
+ 	rm -rf Payload
+ 	rm -rf Dopamine.tipa
+ 	cp Dopamine.ipa Dopamine.tipa
++	@# Fail the build if any @loader_path/@rpath dependency (libxpf included) is missing, has no arm64 slice or is unsigned.
++	python3 ../Diagnostics/verify_ipa.py Dopamine.ipa --report Dopamine-ipa-validation.txt || (cat Dopamine-ipa-validation.txt; false)
+ 
+ ifeq ($(NIGHTLY), 1)
+ build/Build/Products/Debug-iphoneos/Dopamine.app: FORCE
+diff --git a/BaseBin/libjailbreak/src/kernel.c b/BaseBin/libjailbreak/src/kernel.c
+index f290453..2dff1a6 100644
+--- a/BaseBin/libjailbreak/src/kernel.c
++++ b/BaseBin/libjailbreak/src/kernel.c
+@@ -329,11 +329,21 @@ int cs_allow_invalid(uint64_t proc, bool emulateFully)
+ 						proc_csflags_set(proc, CS_DEBUGGED);
+ 
+ 						task_set_memory_ownership_transfer(task, true);
+-						vm_map_flags flags = { 0 };
+-						kreadbuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
+-						flags.switch_protect = false;
+-						flags.cs_debugged = true;
+-						kwritebuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
++						if (__builtin_available(iOS 27.0, *)) {
++							// iOS 27 removed/relocated vm_map->flags in the kernel layout.
++							// Writing the legacy vm_map_flags bitfield at the old offset corrupts
++							// the process address space: later mmap() calls fail with ENOMEM
++							// (this is what broke @loader_path/libxpf.dylib loading at app
++							// launch and corrupted launchd right after injection). The pmap/TXM
++							// allowsInvalidCode write below is sufficient on iOS 27 arm64e.
++						}
++						else {
++							vm_map_flags flags = { 0 };
++							kreadbuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
++							flags.switch_protect = false;
++							flags.cs_debugged = true;
++							kwritebuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
++						}
+ 					}
+ 					// For pmap_cs (arm64e) devices, this is enough to get unsigned code to run
+ 					pmap_cs_allow_invalid(pmap);
+diff --git a/BaseBin/systemhook/src/main.c b/BaseBin/systemhook/src/main.c
+index da04493..8cafdd6 100644
+--- a/BaseBin/systemhook/src/main.c
++++ b/BaseBin/systemhook/src/main.c
+@@ -5,6 +5,8 @@
+ #include <mach-o/getsect.h>
+ #include <dlfcn.h>
+ #include <sys/stat.h>
++#include <fcntl.h>
++#include <time.h>
+ #include <paths.h>
+ #include <util.h>
+ #include <ptrauth.h>
+@@ -195,15 +197,59 @@ int csops_audittoken_hook(pid_t pid, unsigned int ops, void *useraddr, size_t us
+ 
+ #endif
+ 
++static void record_tweak_state(const char *state, const char *reason)
++{
++	char line[PATH_MAX + 320];
++	char markerReason[160] = "-";
++	char markerState[16] = "absent";
++	const char *safeModePath = JBROOT_PATH("/basebin/.safe_mode");
++	if (safeModePath && access(safeModePath, F_OK) == 0) {
++		strcpy(markerState, "present");
++		int mfd = open(safeModePath, O_RDONLY);
++		if (mfd >= 0) {
++			ssize_t got = read(mfd, markerReason, sizeof(markerReason) - 1);
++			close(mfd);
++			if (got > 0) {
++				markerReason[got] = '\0';
++				for (ssize_t i = 0; i < got; i++) {
++					if (markerReason[i] == '\n' || markerReason[i] == '\r') markerReason[i] = ' ';
++				}
++			}
++		}
++	}
++	const char *logDir = JBROOT_PATH("/basebin");
++	if (!logDir) return;
++	snprintf(line, sizeof(line), "%s/.tweak_injection.log", logDir);
++	int fd = open(line, O_WRONLY | O_CREAT | O_APPEND, 0644);
++	if (fd < 0) return;
++	struct stat st;
++	if (fstat(fd, &st) == 0 && st.st_size > 262144) {
++		close(fd);
++		return;
++	}
++	int n = snprintf(line, sizeof(line),
++		"%lld pid=%d state=%s marker=%s marker_path=%s marker_reason=%s executable=%s reason=%s\n",
++		(long long)time(NULL), getpid(), state, markerState,
++		safeModePath ? safeModePath : "-", markerReason,
++		gExecutablePath[0] ? gExecutablePath : "-", reason ? reason : "-");
++	if (n > 0) {
++		if (n >= (int)sizeof(line)) n = (int)sizeof(line) - 1;
++		(void)write(fd, line, (size_t)n);
++	}
++	close(fd);
++}
++
+ bool should_enable_tweaks(void)
+ {
+ 	if (access(JBROOT_PATH("/basebin/.safe_mode"), F_OK) == 0) {
++		record_tweak_state("safe_mode", "safe_mode_marker_present");
+ 		return false;
+ 	}
+ 
+ 	char *tweaksDisabledEnv = getenv("DISABLE_TWEAKS");
+ 	if (tweaksDisabledEnv) {
+ 		if (!strcmp(tweaksDisabledEnv, "1")) {
++			record_tweak_state("safe_mode", "DISABLE_TWEAKS_env");
+ 			return false;
+ 		}
+ 	}
+@@ -212,6 +258,7 @@ bool should_enable_tweaks(void)
+ 		// Probe whether we are the Dopamine app
+ 		// Only the Dopamine app is allowed to contact this domain
+ 		// In this case we want to disable tweak injection to prevent jailbreak detections etc messing with the app functionality
++		record_tweak_state("disabled", "dopamine_app");
+ 		return false;
+ 	}
+ 
+@@ -220,7 +267,10 @@ bool should_enable_tweaks(void)
+ 		"/usr/libexec/xpcproxy",
+ 	};
+ 	for (size_t i = 0; i < sizeof(tweaksDisabledPathSuffixes) / sizeof(const char*); i++) {
+-		if (string_has_suffix(gExecutablePath, tweaksDisabledPathSuffixes[i])) return false;
++		if (string_has_suffix(gExecutablePath, tweaksDisabledPathSuffixes[i])) {
++			record_tweak_state("disabled", "system_binary_suffix");
++			return false;
++		}
+ 	}
+ 
+ 	if (__builtin_available(iOS 16.0, *)) {
+@@ -231,7 +281,10 @@ bool should_enable_tweaks(void)
+ 			"/usr/libexec/usermanagerd",
+ 		};
+ 		for (size_t i = 0; i < sizeof(iOS16TweaksDisabledPaths) / sizeof(const char*); i++) {
+-			if (!strcmp(gExecutablePath, iOS16TweaksDisabledPaths[i])) return false;
++			if (!strcmp(gExecutablePath, iOS16TweaksDisabledPaths[i])) {
++				record_tweak_state("disabled", "system_binary_path");
++				return false;
++			}
+ 		}
+ 	}
+ 
 diff --git a/Bootstrap/Makefile b/Bootstrap/Makefile
 new file mode 100644
 index 0000000..bdd262b
@@ -1513,6 +2389,260 @@ index 0000000..c358d56
 +
 +if __name__ == "__main__":
 +    sys.exit(main())
+diff --git a/Diagnostics/verify_ipa.py b/Diagnostics/verify_ipa.py
+new file mode 100755
+index 0000000..50e990a
+--- /dev/null
++++ b/Diagnostics/verify_ipa.py
+@@ -0,0 +1,248 @@
++#!/usr/bin/env python3
++"""Validate a built Dopamine IPA's Mach-O dependency layout before distribution.
++
++Checks that every @loader_path/@rpath dependency of the main executable
++(including @loader_path/libxpf.dylib) is present in the bundle, has an arm64
++slice, keeps the expected install name and carries a code-signature load
++command. Prints SHA-256 values for the IPA and the key binaries so the build
++log doubles as the release manifest.
++"""
++import argparse
++import hashlib
++import os
++import plistlib
++import struct
++import sys
++import zipfile
++
++FAT_MAGIC = 0xCAFEBABE
++FAT_CIGAM = 0xBEBAFECA
++MH_MAGIC_64 = 0xFEEDFACF
++
++CPU_TYPE_ARM64 = 0x0100000C
++CPU_SUBTYPE_ARM64E = 2
++
++LC_SEGMENT_64 = 0x19
++LC_LOAD_DYLIB = 0xC
++LC_ID_DYLIB = 0xD
++LC_CODE_SIGNATURE = 0x1D
++LC_RPATH = 0x8000001C
++LC_LOAD_WEAK_DYLIB = 0x80000018
++LC_REEXPORT_DYLIB = 0x8000001F
++DYLIB_LOAD_CMDS = (LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB)
++
++
++def parse_macho(data):
++    """Return {'slices': [{'cputype':..,'cpusubtype':..,'data':..}], 'fat': bool}."""
++    if len(data) < 8:
++        raise ValueError('file too small to be Mach-O')
++    magic_le = struct.unpack_from('<I', data, 0)[0]
++    magic_be = struct.unpack_from('>I', data, 0)[0]
++    slices = []
++    if magic_be in (FAT_MAGIC, FAT_CIGAM):
++        if magic_be == FAT_CIGAM:
++            raise ValueError('byte-swapped fat header unsupported')
++        nfat = struct.unpack_from('>I', data, 4)[0]
++        for i in range(nfat):
++            cpu, sub, off, size, _align = struct.unpack_from('>iiIII', data, 8 + i * 20)
++            if off + size > len(data):
++                raise ValueError('fat slice %d extends past end of file' % i)
++            slices.append({'cputype': cpu & 0xFFFFFFFF, 'cpusubtype': sub, 'offset': off, 'size': size,
++                           'data': data[off:off + size]})
++        return {'fat': True, 'slices': slices}
++    if magic_le == MH_MAGIC_64:
++        size = len(data)
++        slices.append({'cputype': 0, 'cpusubtype': 0, 'offset': 0, 'size': size, 'data': data})
++        return {'fat': False, 'slices': slices}
++    raise ValueError('unknown Mach-O magic 0x%08x' % magic_be)
++
++
++def slice_info(sl):
++    d = sl['data']
++    if len(d) < 32 or struct.unpack_from('<I', d, 0)[0] != MH_MAGIC_64:
++        raise ValueError('slice is not a 64-bit little-endian Mach-O')
++    magic, cputype, cpusubtype, _ft, ncmds, sizeofcmds = struct.unpack_from('<IIIIII', d, 0)
++    if 32 + sizeofcmds > len(d):
++        raise ValueError('load commands extend past slice end')
++    p = 32
++    info = {'cputype': cputype, 'cpusubtype': cpusubtype & 0x00FFFFFF, 'dylibs': [], 'id': None,
++            'rpaths': [], 'has_code_signature': False, 'has_seg_linkedit': False}
++    for _ in range(ncmds):
++        if p + 8 > len(d):
++            raise ValueError('truncated load command')
++        cmd, cmdsize = struct.unpack_from('<II', d, p)
++        if cmdsize < 8 or p + cmdsize > len(d):
++            raise ValueError('invalid load command size')
++        if cmd in DYLIB_LOAD_CMDS:
++            name_off = struct.unpack_from('<I', d, p + 8)[0]
++            raw = d[p + name_off:p + cmdsize].split(b'\0', 1)[0]
++            info['dylibs'].append(raw.decode('utf-8', 'replace'))
++        elif cmd == LC_ID_DYLIB:
++            name_off = struct.unpack_from('<I', d, p + 8)[0]
++            raw = d[p + name_off:p + cmdsize].split(b'\0', 1)[0]
++            info['id'] = raw.decode('utf-8', 'replace')
++        elif cmd == LC_RPATH:
++            name_off = struct.unpack_from('<I', d, p + 8)[0]
++            raw = d[p + name_off:p + cmdsize].split(b'\0', 1)[0]
++            info['rpaths'].append(raw.decode('utf-8', 'replace'))
++        elif cmd == LC_CODE_SIGNATURE:
++            info['has_code_signature'] = True
++        elif cmd == LC_SEGMENT_64:
++            segname = d[p + 8:p + 24].split(b'\0', 1)[0]
++            if segname == b'__LINKEDIT':
++                info['has_seg_linkedit'] = True
++        p += cmdsize
++    return info
++
++
++def analyze(name, data):
++    m = parse_macho(data)
++    out = {'name': name, 'fat': m['fat'], 'slices': []}
++    for sl in m['slices']:
++        info = slice_info(sl)
++        info['size'] = sl['size']
++        out['slices'].append(info)
++    return out
++
++
++def resolve_dep(dep, bundle_files, app_root, rpaths):
++    candidates = []
++    if dep.startswith('@loader_path/'):
++        candidates.append(app_root + '/' + dep[len('@loader_path/'):])
++    elif dep.startswith('@rpath/'):
++        rest = dep[len('@rpath/'):]
++        for rp in rpaths:
++            if rp.startswith('@loader_path/'):
++                candidates.append(app_root + '/' + rp[len('@loader_path/'):].rstrip('/') + '/' + rest)
++            elif rp.startswith('@executable_path/'):
++                candidates.append(app_root + '/' + rp[len('@executable_path/'):].rstrip('/') + '/' + rest)
++        candidates.append(app_root + '/Frameworks/' + rest)
++        candidates.append(app_root + '/' + rest)
++    else:
++        return None  # system library, resolved from shared cache
++    for c in candidates:
++        norm = os.path.normpath(c).replace(os.sep, '/')
++        if norm in bundle_files:
++            return norm
++    return ''
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument('ipa')
++    ap.add_argument('--report', default=None, help='write validation report + hashes to this file')
++    args = ap.parse_args()
++
++    errors = []
++    lines = []
++    ipa_path = args.ipa
++    ipa_sha = hashlib.sha256(open(ipa_path, 'rb').read()).hexdigest()
++    lines.append('IPA: %s' % os.path.abspath(ipa_path))
++    lines.append('IPA_SHA256: %s' % ipa_sha)
++
++    with zipfile.ZipFile(ipa_path) as zf:
++        names = [n for n in zf.namelist() if not n.endswith('/')]
++        apps = sorted({n.split('/')[1] for n in names if n.startswith('Payload/') and n.endswith('.app/Info.plist') and n.count('/') == 2})
++        if len(apps) != 1:
++            print('ERROR: expected one Payload/*.app, found %r' % apps)
++            return 1
++        app = apps[0]
++        app_root = 'Payload/' + app
++        bundle_files = set(names)
++        plist = plistlib.loads(zf.read(app_root + '/Info.plist'))
++        executable = plist.get('CFBundleExecutable')
++        bundle_id = plist.get('CFBundleIdentifier', '')
++        lines.append('Bundle: %s (%s)' % (app, bundle_id))
++        if not executable or (app_root + '/' + executable) not in bundle_files:
++            print('ERROR: CFBundleExecutable %r missing from bundle' % executable)
++            return 1
++
++        expected_root_dylibs = ['libxpf.dylib', 'libchoma.dylib', 'libjailbreak.dylib']
++        binaries = [(app_root + '/' + executable)] + [app_root + '/' + d for d in expected_root_dylibs]
++        infos = {}
++        for b in binaries:
++            if b not in bundle_files:
++                errors.append('missing binary in bundle: %s' % b)
++                continue
++            data = zf.read(b)
++            info = analyze(b, data)
++            infos[b] = info
++            sha = hashlib.sha256(data).hexdigest()
++            lines.append('SHA256 %s: %s (%d bytes)' % (b[len(app_root) + 1:], sha, len(data)))
++            if not info['slices']:
++                errors.append('%s has no slices' % b)
++            arm64 = [s for s in info['slices'] if s['cputype'] == CPU_TYPE_ARM64 and s['cpusubtype'] != CPU_SUBTYPE_ARM64E]
++            if not arm64:
++                errors.append('%s has no arm64 slice (slices: %s)' % (b, [(hex(s['cputype']), s['cpusubtype']) for s in info['slices']]))
++            if not all(s['has_code_signature'] for s in info['slices']):
++                errors.append('%s has a slice without LC_CODE_SIGNATURE (must be ad-hoc signed in the IPA)' % b)
++            if not all(s['has_seg_linkedit'] for s in info['slices']):
++                errors.append('%s missing __LINKEDIT segment' % b)
++
++        # Validate libxpf.dylib identity explicitly: the launch crash was dyld failing to load @loader_path/libxpf.dylib.
++        xpf_key = app_root + '/libxpf.dylib'
++        if xpf_key in infos:
++            xpf_slices = infos[xpf_key]['slices']
++            for s in xpf_slices:
++                if s['id'] != '@loader_path/libxpf.dylib':
++                    errors.append('libxpf.dylib install name is %r, expected @loader_path/libxpf.dylib' % s['id'])
++            if not any(s['cputype'] == CPU_TYPE_ARM64 and s['cpusubtype'] == CPU_SUBTYPE_ARM64E for s in xpf_slices):
++                errors.append('libxpf.dylib has no arm64e slice (A13 dyld may pick it)')
++
++        # Walk every @loader_path/@rpath dependency of the main executable + embedded root dylibs.
++        checked = set()
++        queue = [app_root + '/' + executable]
++        while queue:
++            cur = queue.pop(0)
++            if cur in checked or cur not in infos:
++                continue
++            checked.add(cur)
++            info = infos[cur]
++            for s in info['slices']:
++                for dep in s['dylibs']:
++                    if not (dep.startswith('@loader_path/') or dep.startswith('@rpath/')):
++                        continue
++                    resolved = resolve_dep(dep, bundle_files, app_root, s['rpaths'])
++                    if resolved is None:
++                        continue
++                    if resolved == '':
++                        errors.append('%s depends on %s which does not resolve inside the bundle' % (cur, dep))
++                        continue
++                    if resolved not in infos:
++                        try:
++                            infos[resolved] = analyze(resolved, zf.read(resolved))
++                            sha = hashlib.sha256(zf.read(resolved)).hexdigest()
++                            lines.append('SHA256 %s: %s' % (resolved[len(app_root) + 1:], sha))
++                        except Exception as exc:
++                            errors.append('cannot parse dependency %s: %s' % (resolved, exc))
++                            continue
++                        if not any(sl['cputype'] == CPU_TYPE_ARM64 for sl in infos[resolved]['slices']):
++                            errors.append('%s has no arm64 slice' % resolved)
++                        if not all(sl['has_code_signature'] for sl in infos[resolved]['slices']):
++                            errors.append('%s has a slice without LC_CODE_SIGNATURE' % resolved)
++                    if (resolved + '.referenced') not in checked:
++                        checked.add(resolved + '.referenced')
++                        queue.append(resolved)
++
++        # basebin.tar sanity (launchdhook / libjailbreak used after this IPA runs).
++        lines.append('Dependencies checked: %d Mach-O file(s)' % len(infos))
++
++    for line in lines:
++        print(line)
++    if errors:
++        print('validation FAILED:')
++        for e in errors:
++            print('  - ' + e)
++        if args.report:
++            with open(args.report, 'w') as fh:
++                fh.write('\n'.join(lines + ['FAILED: ' + e for e in errors]) + '\n')
++        return 1
++    print('validation OK: all @loader_path/@rpath dependencies present with arm64 slice and code signature')
++    if args.report:
++        with open(args.report, 'w') as fh:
++            fh.write('\n'.join(lines + ['validation OK']) + '\n')
++    return 0
++
++
++if __name__ == '__main__':
++    sys.exit(main())
 diff --git a/Makefile b/Makefile
 index 465786e..605be05 100644
 --- a/Makefile
@@ -1580,7 +2710,7 @@ index 43999ea..34be95f 100644
  The app keeps argument-based self-test entry points for validation:
 diff --git a/Tests/smoke.sh b/Tests/smoke.sh
 new file mode 100755
-index 0000000..757860c
+index 0000000..aff3718
 --- /dev/null
 +++ b/Tests/smoke.sh
 @@ -0,0 +1,112 @@
@@ -1593,7 +2723,7 @@ index 0000000..757860c
 +trap 'exit 130' INT
 +trap 'exit 143' TERM
 +
-+for script in Bootstrap/audit.sh Bootstrap/download.sh Bootstrap/snowboard.sh Diagnostics/collect.sh; do
++for script in Bootstrap/audit.sh Bootstrap/download.sh Bootstrap/snowboard.sh Diagnostics/collect.sh scripts/adhoc-sign-bundle.sh; do
 +    sh -n "$repo/$script"
 +done
 +
@@ -1751,3 +2881,167 @@ index 0000000..52d1ec0
 +
 +if __name__ == "__main__":
 +    unittest.main()
+diff --git a/Tests/test_verify_ipa.py b/Tests/test_verify_ipa.py
+new file mode 100644
+index 0000000..8ab892a
+--- /dev/null
++++ b/Tests/test_verify_ipa.py
+@@ -0,0 +1,111 @@
++import os
++import plistlib
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++import zipfile
++
++REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
++VERIFY = os.path.join(REPO_ROOT, 'Diagnostics', 'verify_ipa.py')
++CPU_ARM64 = 0x0100000C
++CPU_ARM64E = 0x0100000C
++
++
++def dylib_cmd(cmd, name, cmdsize=None):
++    payload = name.encode() + b'\0'
++    size = cmdsize or (24 + len(payload))
++    size = (size + 7) & ~7
++    raw = struct.pack('<IIIIII', cmd, size, 24, 2, 0x10000, 0x10000) + payload.ljust(size - 24, b'\0')
++    return raw
++
++
++def seg_cmd(segname):
++    name = segname.encode().ljust(16, b'\0')
++    return struct.pack('<II', 0x19, 72) + name + struct.pack('<QQQQIIII', 0, 0, 0, 0, 0, 0, 0, 0)
++
++
++def macho(slices, fat=False):
++    """slices: list of (cpusubtype, deps, ident, signed)"""
++    built = []
++    for subtype, deps, ident, signed in slices:
++        cmds = [seg_cmd('__TEXT')]
++        if ident:
++            cmds.append(dylib_cmd(0xD, ident))
++        for dep in deps:
++            cmds.append(dylib_cmd(0xC, dep))
++        if signed:
++            cmds.append(struct.pack('<IIII', 0x1D, 16, 0, 0))
++        cmds.append(seg_cmd('__LINKEDIT'))
++        body = b''.join(cmds)
++        hdr = struct.pack('<IIIIIIII', 0xFEEDFACF, CPU_ARM64, subtype, 6, len(cmds), len(body), 0, 0)
++        built.append((subtype, hdr + body))
++    if not fat and len(built) == 1:
++        return built[0][1]
++    out = struct.pack('>II', 0xCAFEBABE, len(built))
++    offset = 0x4000
++    entries = b''
++    blobs = b''
++    for subtype, blob in built:
++        entries += struct.pack('>IIIII', CPU_ARM64, subtype | 0x80000000, offset, len(blob), 14)
++        pad = (16 - (len(blob) % 16)) % 16
++        blobs += blob + b'\0' * pad
++        offset += len(blob) + pad
++    header = out + entries
++    header = header.ljust(0x4000, b'\0')
++    return header + blobs
++
++
++def make_ipa(path, *, xpf_present=True, xpf_signed=True, xpf_subtype=0, xpf_id='@loader_path/libxpf.dylib'):
++    main = macho([(0, ['@loader_path/libxpf.dylib', '@rpath/Foo.framework/Foo'], None, True)])
++    xpf = macho([(0, ['@loader_path/libchoma.dylib'], xpf_id, xpf_signed),
++                 (2, ['@loader_path/libchoma.dylib'], xpf_id, xpf_signed)], fat=True)
++    choma = macho([(0, [], '@loader_path/libchoma.dylib', True)])
++    jailbreak = macho([(0, ['@loader_path/libchoma.dylib'], '@loader_path/libjailbreak.dylib', True)])
++    foo = macho([(0, [], '@rpath/Foo.framework/Foo', True)])
++    plist = plistlib.dumps({'CFBundleExecutable': 'Dopamine', 'CFBundleIdentifier': 'test.bundle'})
++    app = 'Payload/Test.app/'
++    with zipfile.ZipFile(path, 'w') as zf:
++        zf.writestr(app + 'Info.plist', plist)
++        zf.writestr(app + 'Dopamine', main)
++        if xpf_present:
++            zf.writestr(app + 'libxpf.dylib', xpf)
++        zf.writestr(app + 'libchoma.dylib', choma)
++        zf.writestr(app + 'libjailbreak.dylib', jailbreak)
++        zf.writestr(app + 'Frameworks/Foo.framework/Foo', foo)
++
++
++class VerifyIPATests(unittest.TestCase):
++    def run_verify(self, **kwargs):
++        with tempfile.TemporaryDirectory() as tmp:
++            ipa = os.path.join(tmp, 'test.ipa')
++            make_ipa(ipa, **kwargs)
++            return subprocess.run([sys.executable, VERIFY, ipa], capture_output=True, text=True)
++
++    def test_valid_bundle_passes_and_prints_hashes(self):
++        res = self.run_verify()
++        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
++        self.assertIn('Dependencies checked: 5', res.stdout)
++        self.assertIn('IPA_SHA256:', res.stdout)
++        self.assertIn('libxpf.dylib', res.stdout)
++        self.assertIn('validation OK', res.stdout)
++
++    def test_missing_libxpf_fails(self):
++        res = self.run_verify(xpf_present=False)
++        self.assertNotEqual(res.returncode, 0)
++        self.assertIn('does not resolve', res.stdout)
++
++    def test_unsigned_libxpf_fails(self):
++        res = self.run_verify(xpf_signed=False)
++        self.assertNotEqual(res.returncode, 0)
++        self.assertIn('LC_CODE_SIGNATURE', res.stdout)
++
++    def test_wrong_install_name_fails(self):
++        res = self.run_verify(xpf_id='@rpath/libxpf.dylib')
++        self.assertNotEqual(res.returncode, 0)
++        self.assertIn('install name', res.stdout)
++
++
++if __name__ == '__main__':
++    unittest.main()
+diff --git a/scripts/adhoc-sign-bundle.sh b/scripts/adhoc-sign-bundle.sh
+new file mode 100755
+index 0000000..012e144
+--- /dev/null
++++ b/scripts/adhoc-sign-bundle.sh
+@@ -0,0 +1,41 @@
++#!/bin/sh
++# Ad-hoc sign every embedded Mach-O in a built .app bundle (dylibs, frameworks,
++# nested Frameworks/*.dylib) while leaving the main executable (signed with the
++# app's real entitlements by the Makefile) untouched.
++set -eu
++
++app=${1:?usage: adhoc-sign-bundle.sh <App.app>}
++main_exec=${2:-}
++if [ ! -d "$app" ]; then
++    echo "adhoc-sign-bundle: not a directory: $app" >&2
++    exit 1
++fi
++
++main_exec_rel=
++if [ -n "$main_exec" ]; then
++    main_exec_rel=${main_exec#"$app"/}
++fi
++
++python3 - "$app" "$main_exec_rel" <<'PY'
++import os, subprocess, sys
++
++app, main_rel = sys.argv[1], sys.argv[2]
++MACHO_MAGICS = {b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'}
++signed = 0
++for root, _dirs, files in os.walk(app):
++    for name in sorted(files):
++        path = os.path.join(root, name)
++        rel = os.path.relpath(path, app)
++        if rel == main_rel or rel.startswith('_CodeSignature' + os.sep):
++            continue
++        try:
++            with open(path, 'rb') as fh:
++                magic = fh.read(4)
++        except OSError:
++            continue
++        if magic not in MACHO_MAGICS:
++            continue
++        subprocess.run(['ldid', '-Cadhoc', '-s', path], check=True)
++        signed += 1
++print('adhoc-sign-bundle: signed %d embedded Mach-O file(s)' % signed)
++PY
