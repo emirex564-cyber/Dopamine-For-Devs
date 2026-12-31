@@ -334,7 +334,7 @@ index cf06b9e..3d4966a 100644
 \ No newline at end of file
 +@end
 diff --git a/Application/Dopamine/Jailbreak/DOBootstrapper.m b/Application/Dopamine/Jailbreak/DOBootstrapper.m
-index 2709c96..8898e50 100644
+index 2709c96..4fecc10 100644
 --- a/Application/Dopamine/Jailbreak/DOBootstrapper.m
 +++ b/Application/Dopamine/Jailbreak/DOBootstrapper.m
 @@ -334,7 +334,9 @@ static void restart_network_policy_daemons(void)
@@ -454,7 +454,7 @@ index 2709c96..8898e50 100644
      }
      
      NSString *basebinPath = JBROOT_PATH(@"/basebin");
-@@ -610,10 +613,20 @@ static void restart_network_policy_daemons(void)
+@@ -610,16 +613,29 @@ static void restart_network_policy_daemons(void)
      };
      
      
@@ -478,7 +478,19 @@ index 2709c96..8898e50 100644
      if (needsBootstrap) {
          // First, wipe any existing content that's not basebin
          for (NSURL *subItemURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:JBROOT_PATH(@"/")] includingPropertiesForKeys:nil options:0 error:nil]) {
-@@ -678,7 +691,7 @@ static void restart_network_policy_daemons(void)
+-            if (![subItemURL.lastPathComponent isEqualToString:@"basebin"]) {
+-                [[NSFileManager defaultManager] removeItemAtURL:subItemURL error:nil];
+-            }
++            // Rootless applications are user state. Never remove them while
++            // recovering or reinstalling the bootstrap; package installation
++            // can repair Sileo in place after the base layout is restored.
++            if ([subItemURL.lastPathComponent isEqualToString:@"basebin"] ||
++                [subItemURL.lastPathComponent isEqualToString:@"Applications"]) continue;
++            [[NSFileManager defaultManager] removeItemAtURL:subItemURL error:nil];
+         }
+         
+         /*void (^bootstrapDownloadCompletion)(NSString *, NSError *) = ^(NSString *path, NSError *error) {
+@@ -678,7 +694,7 @@ static void restart_network_policy_daemons(void)
      
      NSArray *packageInfos = [dpkgStatus componentsSeparatedByString:@"\n\n"];
      for (NSString *packageInfo in packageInfos) {
@@ -487,7 +499,7 @@ index 2709c96..8898e50 100644
              __block NSString *version = nil;
              [packageInfo enumerateLinesUsingBlock:^(NSString * _Nonnull line, BOOL * _Nonnull stop) {
                  if ([line hasPrefix:@"Version: "]) {
-@@ -874,6 +887,10 @@ static void restart_network_policy_daemons(void)
+@@ -874,6 +890,10 @@ static void restart_network_policy_daemons(void)
          NSFilePosixPermissions : @0755,
      };
      NSError *error = nil;
@@ -498,7 +510,7 @@ index 2709c96..8898e50 100644
      if (![fileManager createDirectoryAtPath:directoryPath withIntermediateDirectories:YES attributes:ownershipAttributes error:&error] ||
          ![fileManager setAttributes:directoryAttributes ofItemAtPath:directoryPath error:&error]) {
          return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
-@@ -888,6 +905,9 @@ static void restart_network_policy_daemons(void)
+@@ -888,6 +908,9 @@ static void restart_network_policy_daemons(void)
          if (!attributes) {
              return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
          }
@@ -508,7 +520,7 @@ index 2709c96..8898e50 100644
          if ([attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
              if (![fileManager setAttributes:ownershipAttributes ofItemAtPath:itemPath error:&error]) {
                  return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
-@@ -901,12 +921,27 @@ static void restart_network_policy_daemons(void)
+@@ -901,12 +924,27 @@ static void restart_network_policy_daemons(void)
  {
      NSArray *enabledPackageManagers = [[DOUIManager sharedInstance] enabledPackageManagers];
      for (NSDictionary *packageManagerDict in enabledPackageManagers) {
