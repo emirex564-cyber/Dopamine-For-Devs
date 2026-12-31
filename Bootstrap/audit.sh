@@ -71,6 +71,12 @@ do
 done
 
 plist_tool=$(command -v plutil || :)
+script_dir=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)
+printf '\nSnowBoard preferences check\n'
+if ! sh "$script_dir/snowboard.sh" check "$root"; then
+    printf '%s\n' 'SnowBoard or PreferenceLoader files need review'
+fi
+
 printf '\nApplication bundles\n'
 if [ ! -d "$root/Applications" ]; then
     printf '%s\n' 'Applications directory missing'

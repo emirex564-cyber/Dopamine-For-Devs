@@ -12,7 +12,13 @@ case "$output" in
     /*) ;;
     *) output="$(pwd)/$output" ;;
 esac
-for tool in curl zstd tar mktemp awk; do
+script_dir=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)
+decoder="$script_dir/../build/bootstrap-decode"
+if [ ! -x "$decoder" ]; then
+    printf '%s\n' 'Build the archive decoder with make bootstrap first.' >&2
+    exit 1
+fi
+for tool in curl tar mktemp awk; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         printf 'Required command missing: %s\n' "$tool" >&2
         exit 1
@@ -31,8 +37,7 @@ for version in 1800 1900; do
     curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --connect-timeout 15 --max-time 180 --retry 2 --retry-max-time 240 \
         --output "$staging/$filename" "$url"
-    zstd -tq "$staging/$filename"
-    zstd -dcq "$staging/$filename" > "$staging/bootstrap.tar"
+    "$decoder" "$staging/$filename" "$staging/bootstrap.tar"
     tar -tf "$staging/bootstrap.tar" > "$staging/entries"
     if ! awk '
         { sub(/^\.\//, "") }

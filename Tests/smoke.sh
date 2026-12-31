@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' 0
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-for script in Bootstrap/audit.sh Bootstrap/download.sh Diagnostics/collect.sh; do
+for script in Bootstrap/audit.sh Bootstrap/download.sh Bootstrap/snowboard.sh Diagnostics/collect.sh; do
     sh -n "$repo/$script"
 done
 
@@ -41,12 +41,45 @@ fi
 grep -F 'SnowBoard.plist' "$tmp/audit"
 grep -F 'Info.plist missing' "$tmp/audit"
 
+# Verify the exact capitalization used in the official rootless payload.
+cat >> "$root/Library/dpkg/status" <<'STATUS'
+
+Package: com.spark.snowboard
+Architecture: iphoneos-arm64
+Version: 2.0.6
+Status: hold ok installed
+
+Package: preferenceloader
+Architecture: iphoneos-arm64
+Version: 2
+Status: install ok installed
+STATUS
+if sh "$repo/Bootstrap/snowboard.sh" check "$root" > "$tmp/snowboard"; then
+    printf '%s\n' 'Missing preferences payload was not detected' >&2
+    exit 1
+fi
+prefs="$root/Library/PreferenceBundles/SnowboardPrefs.bundle"
+mkdir -p "$prefs"
+printf fixture > "$prefs/Info.plist"
+printf fixture > "$prefs/SnowboardPrefs"
+printf fixture > "$root/Library/PreferenceLoader/Preferences/SnowboardPrefs.plist"
+sh "$repo/Bootstrap/snowboard.sh" check "$root"
+sh "$repo/Bootstrap/audit.sh" "$root" > "$tmp/audit"
+
 # Skip only collection of live logs. Keep the platform inventory and report packaging.
 archive=$(DOPAMINE_SKIP_UNIFIED_LOG=1 sh "$repo/Diagnostics/collect.sh" "$tmp/output" "$root")
 tar -xOf "$archive" report/commands/bootstrap.txt > "$tmp/archived-audit"
 cmp "$tmp/audit" "$tmp/archived-audit"
 
 if command -v zstd >/dev/null 2>&1; then
+    : > "$tmp/empty.zst"
+    printf '%s' 'previous output' > "$tmp/native.tar"
+    cp "$tmp/native.tar" "$tmp/previous"
+    if "$repo/build/bootstrap-decode" "$tmp/empty.zst" "$tmp/native.tar"; then
+        printf '%s\n' 'Empty archive was accepted' >&2
+        exit 1
+    fi
+    cmp "$tmp/previous" "$tmp/native.tar"
     mkdir "$tmp/tools" "$tmp/archives"
     printf '%s\n' 'old archive sentinel' > "$tmp/sentinel"
     cp "$tmp/sentinel" "$tmp/archives/bootstrap_1800.tar.zst"

@@ -1,39 +1,47 @@
 # Dopamine For Devs — bootstrap
 
-Bu depo Procursus bootstrap arşivlerini doğrulayan, kurulu paketleri denetleyen ve iPhone tanı arşivi oluşturan betikleri içerir. Kaynak yama Dopamine-Terminus `3.x` dalındaki `93cf75d` commit’i temel alır. [Kaynak commit](https://github.com/chpeagle7/Dopamine-Terminus/commit/93cf75da3b25b46dad0a7cdd8fe84e83f05a2a58)
+Bu repo Procursus bootstrap arşivlerini hazırlayan kaynak kodunu, iPhone paket denetimini ve panic raporu toplayıcısını içerir. Arşiv açıcı doğrudan bu repodan derlenir. Eski bootstrap yaması Git geçmişinde bulunur.
 
-## Arşivleri hazırlama ve denetleme
+## Bootstrap arşivleri
 
-Mac’te `curl`, `zstd` ve `tar` varsa iki Procursus arşivini indirip doğrula. Betik hem sıkıştırılmış veriyi hem de tar içindeki dpkg yollarını kontrol eder. Doğrulamalar bitene kadar çıktıdaki arşivlere dokunmaz.
+Mac’te C derleyicisi, `pkg-config`, `libzstd`, `curl` ve `tar` ile çalışır. İki resmi Procursus arşivi geçici dizine indirilir. Yerleşik C programı her ZSTD akışını doğrular ve tar denetimi dpkg ile paket veritabanının beklenen konumda bulunduğunu kontrol eder. İkisi de doğrulandıktan sonra arşivler çıktı dizinine alınır.
 
 ```sh
-sh Bootstrap/download.sh ./archives
+make test
+make archives
 ```
 
-Cihazda mevcut bootstrap’ı denetle. Yolu değiştirerek Mac’te bir bootstrap dosya ağacını da inceleyebilirsin. Betik verilen kökteki programları çalıştırmaz.
+## Sileo, SnowBoard ve uygulama paketleri
+
+iPhone’da aşağıdaki denetim kurulu paket durumlarını, SnowBoard dosyalarını ve `/var/jb/Applications` altındaki bundle meta verilerini okur.
 
 ```sh
 sh Bootstrap/audit.sh /var/jb
+sh Bootstrap/snowboard.sh check
 ```
 
-Çıktıda Sileo, SnowBoard, PreferenceLoader, ElleKit, TrollStore satırları ve Installer paketleri aranır. Yarım kalmış paket durumları, tweak dizinleri, ayar girdi dosyaları ve uygulama bundle’larının `Info.plist` ile çalıştırılabilir dosyaları gösterilir. `plutil` bulunmazsa uygulama denetimi dosya düzeyinde kalır. Bu çıktı tweak’in yüklendiğini veya uygulamanın çalıştığını doğrulamaz.
+SnowBoard’un resmi rootless paketi `com.spark.snowboard` ve PreferenceLoader gerektirir. Eksik ayar dosyalarını geri getirmek için önce APT planını incele. Onarım iPhone’da root oturumu ve Sileo’da yapılandırılmış güvenilir paket kaynakları gerektirir. APT’ye paket kaldırma izni verilmez. [SparkDev paket bilgisi](https://sparkdev.me/package/com.spark.snowboard)
 
-## Tanı arşivi
+```sh
+sh Bootstrap/snowboard.sh plan
+sh Bootstrap/snowboard.sh repair
+```
 
-`Bootstrap` ve `Diagnostics` dizinlerini yan yana tut. iPhone’da şu komut, erişilebilen panic ve çökme raporlarını, son 20 dakikanın sistem logunu ve bootstrap denetimini yerel bir arşive toplar.
+Onarım, paketler tekrar yüklendikten sonra plist ve tercih bundle’ını kontrol eder. Ayarlar’da panelin açıldığını doğrulamak için cihazda görmek gerekir. Installer 5.2 kapalı betadır. Installer veya TrollStore Lite açılmıyorsa `Diagnostics/collect.sh` ile uygulama çökme raporunu ve kurulu paket durumunu birlikte yakala. [AppTapp 5.2 durum sayfası](https://apptapp.me/)
+
+## Otomatik panic raporu toplama
+
+Mac’te Python 3.8+ ve `libimobiledevice` gerekir. iPhone 11 USB üzerinden güvenilir olarak eşleştirilince servis macOS kullanıcı oturumu sırasında 120 saniyede bir erişilebilen panic raporlarını kopyalar. Birden fazla iPhone 11 varsa `install --udid UDID` ile tek cihaz seç. Raporlar `~/Library/Application Support/DopamineForDevs/PanicReports` altında saklanır. Aynı dosya tekrar kaydedilmez ve cihazdaki raporlar silinmez. [libimobiledevice araç belgesi](https://github.com/libimobiledevice/libimobiledevice/blob/master/docs/idevicecrashreport.1)
+
+```sh
+python3 Diagnostics/panic_monitor.py install
+python3 Diagnostics/panic_monitor.py status
+```
+
+Toplayıcıyı kaldırmak için `python3 Diagnostics/panic_monitor.py uninstall` kullan. Önceden kopyalanan raporlar saklanır.
+
+iPhone’da ayrıca paket denetimi, erişilebilen uygulama çökme kayıtları ve sistem logunu tek yerel arşive alabilirsin. `Bootstrap` ve `Diagnostics` dizinlerini yan yana tut. Arşiv yolu komutun sonunda yazılır. Root ile toplarsan arşivi aynı kullanıcıyla dışarı al.
 
 ```sh
 sh Diagnostics/collect.sh /var/mobile/Documents
-```
-
-Arşiv yolu komutun sonunda yazılır. Hangi komutların eksik olduğu ve hangi dosyaların alınamadığı `report/commands/status.txt` içinde yer alır. Arşiv yalnızca komutu çalıştıran kullanıcıya açık oluşturulur ve hiçbir yere yüklenmez. Root ile toplarsan arşivi aynı kullanıcıyla dışarı al. Sistem loglarını toplamadan çalıştırmak için `DOPAMINE_SKIP_UNIFIED_LOG=1` kullan.
-
-## Kaynak yama
-
-[Bootstrap yaması](patches/bootstrap-stability.patch) boş ve kesilmiş ZSTD verisini reddeder, her açma işlemi için ayrı bir geçici dizin kullanır ve çıkarılan düzeni kontrol ettikten sonra kurulum işaretini yazar. Tanınmayan eski bootstrap içeriğini koruyup hata döndürür. Paket kontrolü tam kimlik eşleşmesi ister ve `hold ok installed` durumunu kabul eder. Yama yalnızca iki bootstrap kaynak dosyasını değiştirir.
-
-Mac’te iki gerçek Procursus arşivi açıldı ve bozuk girdi örnekleri reddedildi. iPhone 11 üzerinde IPA veya tweak çalışma testi yapılmadı. İki dakika sonraki kernel panic, SnowBoard’un Ayarlar’da görünmemesi ve TrollStore Lite / Installer 5.2 açılış sorunları için cihaz raporları gerekir.
-
-```sh
-sh Tests/smoke.sh
 ```
